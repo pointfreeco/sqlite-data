@@ -127,17 +127,15 @@ let package = Package(
         "SQLiteData",
         "SQLiteDataTestSupport",
         "TestLocals",
+        .product(
+          name: "CompilationTesting",
+          package: "swift-compilation-testing",
+          condition: .when(platforms: [.macOS])
+        ),
         .product(name: "DependenciesTestSupport", package: "swift-dependencies"),
         .product(name: "InlineSnapshotTesting", package: "swift-snapshot-testing"),
         .product(name: "SnapshotTestingCustomDump", package: "swift-snapshot-testing"),
         .product(name: "StructuredQueries", package: "swift-structured-queries"),
-      ]
-    ),
-    .testTarget(
-      name: "SQLiteDataCompilationTests",
-      dependencies: [
-        "SQLiteData",
-        .product(name: "CompilationTesting", package: "swift-compilation-testing"),
       ]
     ),
     .target(
