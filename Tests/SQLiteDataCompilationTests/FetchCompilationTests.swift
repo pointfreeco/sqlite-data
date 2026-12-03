@@ -58,7 +58,7 @@ extension BaseSuite {
            ╰─ warning: 'init(wrappedValue:database:animation:)' is deprecated: Remove unused parameters: 'database', 'animation'. [#DeprecatedDeclaration]
           @FetchOne(animation: .default) var row = Row(id: 1)
            ˄
-           ╰─ warning: 'init(wrappedValue:database:animation:)' is deprecated: '@Selection' type requires a query to be fetched; provide one or remove unused parameters: 'database', 'scheduler'. [#DeprecatedDeclaration]
+           ╰─ warning: 'init(wrappedValue:database:animation:)' is deprecated: '@Selection' type requires a query to be fetched; provide one or remove unused parameters: 'database', 'animation'. [#DeprecatedDeclaration]
         }
         """
       }
@@ -111,7 +111,7 @@ extension BaseSuite {
         struct Model {
           @FetchAll(animation: .default) var rows: [Row]
            ˄
-           ╰─ warning: 'init(wrappedValue:database:animation:)' is deprecated: '@Selection' type requires a query to be fetched; provide one or remove unused parameters: 'database', 'scheduler'. [#DeprecatedDeclaration]
+           ╰─ warning: 'init(wrappedValue:database:animation:)' is deprecated: '@Selection' type requires a query to be fetched; provide one or remove unused parameters: 'database', 'animation'. [#DeprecatedDeclaration]
         }
         """
       }

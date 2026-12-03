@@ -487,7 +487,7 @@ extension FetchAll: Equatable where Element: Equatable {
       *,
       deprecated,
       message: """
-        '@Selection' type requires a query to be fetched; provide one or remove unused parameters: 'database', 'scheduler'.
+        '@Selection' type requires a query to be fetched; provide one or remove unused parameters: 'database', 'animation'.
         """
     )
     public init(
