@@ -1496,7 +1496,7 @@ public struct _Sectioning<Key>: Hashable, Sendable {
 }
 
 @resultBuilder
-public enum _SectionBuilder<Key> {
+public enum _RequiredSectionBuilder<Key> {
   public static func buildExpression(
     _ expression: some QueryExpression<Key>
   ) -> _Sectioning<Key> {
@@ -1513,13 +1513,36 @@ public enum _SectionBuilder<Key> {
     component
   }
 
-  @available(
-    *,
-    unavailable,
-    message: "Sectioning is required here. Add an 'else' branch, or section by an optional key."
-  )
+  @available(*, unavailable, message: "Sectioning is required here. Add an 'else' branch.")
   public static func buildOptional(_ component: _Sectioning<Key>?) -> _Sectioning<Key> {
     fatalError()
+  }
+
+  public static func buildEither(first component: _Sectioning<Key>) -> _Sectioning<Key> {
+    component
+  }
+
+  public static func buildEither(second component: _Sectioning<Key>) -> _Sectioning<Key> {
+    component
+  }
+}
+
+@resultBuilder
+public enum _SectionBuilder<Key> {
+  public static func buildExpression(
+    _ expression: some QueryExpression<Key>
+  ) -> _Sectioning<Key> {
+    _Sectioning(expression)
+  }
+
+  public static func buildExpression(
+    _ orderingTerm: _OrderingTerm<Key>
+  ) -> _Sectioning<Key> {
+    _Sectioning(orderingTerm)
+  }
+
+  public static func buildBlock(_ component: _Sectioning<Key>) -> _Sectioning<Key> {
+    component
   }
 
   public static func buildEither(first component: _Sectioning<Key>) -> _Sectioning<Key> {

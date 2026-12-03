@@ -35,11 +35,11 @@ extension BaseSuite {
             sectionBy: {
               if isSectioned {
                              ˄
-                             ╰─ error: 'buildOptional' is unavailable: Sectioning is required here. Add an 'else' branch, or section by an optional key.
+                             ╰─ error: 'buildOptional' is unavailable: Sectioning is required here. Add an 'else' branch.
                 $0.category
               }
               ˄
-              ╰─ error: 'buildOptional' is unavailable: Sectioning is required here. Add an 'else' branch, or section by an optional key.
+              ╰─ error: 'buildOptional' is unavailable: Sectioning is required here. Add an 'else' branch.
             }
           )
         }
@@ -77,13 +77,13 @@ extension BaseSuite {
           _ = try Reminder.all.fetchAll(
             db,
             sectionBy: {
-                       ˄
-                       ╰─ error: value of optional type '_Sectioning<TableColumn<Reminder.TableColumns.QueryValue, String?>.QueryValue>?' (aka 'Optional<_Sectioning<Optional<String>>>') must be unwrapped to a value of type '_Sectioning<TableColumn<Reminder.TableColumns.QueryValue, String?>.QueryValue>' (aka '_Sectioning<Optional<String>>')
-                       ╰─ note: coalesce using '??' to provide a default when the optional value contains 'nil'
-                       ╰─ note: force-unwrap using '!' to abort execution if the optional value contains 'nil'
               if isSectioned {
+                             ˄
+                             ╰─ error: 'buildOptional' is unavailable: Sectioning is required here. Add an 'else' branch.
                 $0.priority
               }
+              ˄
+              ╰─ error: 'buildOptional' is unavailable: Sectioning is required here. Add an 'else' branch.
             }
           )
         }

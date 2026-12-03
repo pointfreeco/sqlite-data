@@ -156,12 +156,15 @@ extension BaseSuite {
       }
     }
 
-    @Test func `@FetchOne: optional '@Table' with parameters requires default`() async {
+    @Test func `@FetchOne: optional '@Table' with parameters`() async {
       await assertCompilation(imports: ["SwiftUI"]) {
         """
         @Table struct Reminder {
           let id: Int
         }
+        @Table struct Tag {
+          var title = ""
+        }
         func fetch(
           database: any DatabaseReader,
           scheduler: some ValueObservationScheduler & Hashable
@@ -170,33 +173,34 @@ extension BaseSuite {
           @FetchOne(database: database) var reminderFromDatabase: Reminder?
           @FetchOne(scheduler: scheduler) var scheduledReminder: Reminder?
           @FetchOne(animation: .default) var animatedReminder: Reminder?
+          @FetchOne var tag: Tag?
+          @FetchOne(database: database) var tagFromDatabase: Tag?
+          @FetchOne(scheduler: scheduler) var scheduledTag: Tag?
+          @FetchOne(animation: .default) var animatedTag: Tag?
         }
         """
       } diagnostics: {
-        """
-        import SQLiteData
-        import SwiftUI
+        ""
+      }
+    }
 
+    @Test func `@FetchOne: delayed assignment`() async {
+      await assertCompilation {
+        """
         @Table struct Reminder {
           let id: Int
         }
-        func fetch(
-          database: any DatabaseReader,
-          scheduler: some ValueObservationScheduler & Hashable
-        ) {
-          @FetchOne var reminder: Reminder?
-          @FetchOne(database: database) var reminderFromDatabase: Reminder?
-                    ˄
-                    ╰─ error: missing argument for parameter 'wrappedValue' in call
-                    ╰─ fix-it: wrappedValue: <#Reminder?#>,
-          @FetchOne(scheduler: scheduler) var scheduledReminder: Reminder?
-           ˄
-           ╰─ error: initializer 'init(wrappedValue:database:scheduler:)' requires that 'Reminder' conform to '_Selection'
-          @FetchOne(animation: .default) var animatedReminder: Reminder?
-           ˄
-           ╰─ error: initializer 'init(wrappedValue:database:animation:)' requires that 'Reminder' conform to '_Selection'
+        struct Model {
+          @FetchOne var reminder: Reminder
+          @FetchOne var optionalReminder: Reminder?
+          init(database: any DatabaseReader) {
+            _reminder = FetchOne(wrappedValue: Reminder(id: 1), database: database)
+            _optionalReminder = FetchOne(database: database)
+          }
         }
         """
+      } diagnostics: {
+        ""
       }
     }
 

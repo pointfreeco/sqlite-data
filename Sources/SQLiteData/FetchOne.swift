@@ -187,6 +187,32 @@ public struct FetchOne<Value: Sendable>: Sendable {
     )
   }
 
+  @_documentation(visibility: private)
+  public init(
+    wrappedValue: sending Value = Value._none,
+    database: any DatabaseReader
+  )
+  where
+    Value: StructuredQueriesCore._OptionalProtocol,
+    Value: StructuredQueriesCore.Table,
+    Value.QueryOutput == Value
+  {
+    self.init(wrappedValue: wrappedValue, database: database as (any DatabaseReader)?)
+  }
+
+  @_documentation(visibility: private)
+  public init(
+    wrappedValue: sending Value = Value._none,
+    database: any DatabaseReader
+  )
+  where
+    Value: StructuredQueriesCore._OptionalProtocol,
+    Value: PrimaryKeyedTable,
+    Value.QueryOutput == Value
+  {
+    self.init(wrappedValue: wrappedValue, database: database as (any DatabaseReader)?)
+  }
+
   /// Initializes this property with a query that observes the given row from a table.
   ///
   /// - Parameters:
@@ -593,6 +619,21 @@ extension FetchOne {
     sharedReader = SharedReader(value: wrappedValue)
   }
 
+  @available(*, deprecated, message: "Remove unused parameters: 'database', 'scheduler'.")
+  public init(
+    wrappedValue: sending Value = Value._none,
+    database: (any DatabaseReader)? = nil,
+    scheduler: some ValueObservationScheduler & Hashable
+  )
+  where
+    Value: StructuredQueriesCore._OptionalProtocol,
+    Value: _Selection,
+    Value: PrimaryKeyedTable,
+    Value.QueryOutput == Value
+  {
+    sharedReader = SharedReader(value: wrappedValue)
+  }
+
   /// Initializes this property with a query that fetches the first row from a table.
   ///
   /// - Parameters:
@@ -627,7 +668,7 @@ extension FetchOne {
   ///   - scheduler: The scheduler to observe from. By default, database observation is performed
   ///     asynchronously on the main queue.
   public init(
-    wrappedValue: sending Value,
+    wrappedValue: sending Value = Value._none,
     database: (any DatabaseReader)? = nil,
     scheduler: some ValueObservationScheduler & Hashable
   )
@@ -654,7 +695,7 @@ extension FetchOne {
   ///   - scheduler: The scheduler to observe from. By default, database observation is performed
   ///     asynchronously on the main queue.
   public init(
-    wrappedValue: sending Value,
+    wrappedValue: sending Value = Value._none,
     database: (any DatabaseReader)? = nil,
     scheduler: some ValueObservationScheduler & Hashable
   )
@@ -1148,6 +1189,21 @@ extension FetchOne: Equatable where Value: Equatable {
       sharedReader = SharedReader(value: wrappedValue)
     }
 
+    @available(*, deprecated, message: "Remove unused parameters: 'database', 'animation'.")
+    public init(
+      wrappedValue: sending Value = Value._none,
+      database: (any DatabaseReader)? = nil,
+      animation: Animation
+    )
+    where
+      Value: StructuredQueriesCore._OptionalProtocol,
+      Value: _Selection,
+      Value: PrimaryKeyedTable,
+      Value.QueryOutput == Value
+    {
+      sharedReader = SharedReader(value: wrappedValue)
+    }
+
     /// Initializes this property with a query that fetches the first row from a table.
     ///
     /// - Parameters:
@@ -1178,7 +1234,7 @@ extension FetchOne: Equatable where Value: Equatable {
     ///     the fetched results.
     @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
     public init(
-      wrappedValue: sending Value,
+      wrappedValue: sending Value = Value._none,
       database: (any DatabaseReader)? = nil,
       animation: Animation
     )
@@ -1200,7 +1256,7 @@ extension FetchOne: Equatable where Value: Equatable {
     ///     the fetched results.
     @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
     public init(
-      wrappedValue: sending Value,
+      wrappedValue: sending Value = Value._none,
       database: (any DatabaseReader)? = nil,
       animation: Animation
     )

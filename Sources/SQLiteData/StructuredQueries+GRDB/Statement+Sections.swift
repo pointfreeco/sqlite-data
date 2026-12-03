@@ -20,7 +20,7 @@ extension SelectStatement where QueryValue == (), Joins == () {
   /// - Returns: A collection of all values decoded from the database, grouped into sections.
   public func fetchAll<Key: QueryRepresentable>(
     _ db: Database,
-    @_SectionBuilder<Key> sectionBy sectioning: (From.TableColumns) -> _Sectioning<Key>
+    @_RequiredSectionBuilder<Key> sectionBy sectioning: (From.TableColumns) -> _Sectioning<Key>
   ) throws -> ResultsSectionCollection<From.QueryOutput, Key.QueryOutput>
   where Key.QueryOutput: Hashable {
     let sectionBy = sectioning(From.columns)
@@ -63,7 +63,7 @@ extension Select where From: StructuredQueriesCore.Table {
   @_disfavoredOverload
   public func fetchAll<Key: QueryRepresentable, each J: StructuredQueriesCore.Table>(
     _ db: Database,
-    @_SectionBuilder<Key> sectionBy sectioning: (
+    @_RequiredSectionBuilder<Key> sectionBy sectioning: (
       From.TableColumns, repeat (each J).TableColumns
     ) -> _Sectioning<Key>
   ) throws -> ResultsSectionCollection<QueryValue.QueryOutput, Key.QueryOutput>
@@ -84,7 +84,7 @@ extension Select where From: StructuredQueriesCore.Table {
   @_documentation(visibility: private)
   public func fetchAll<Key: QueryRepresentable>(
     _ db: Database,
-    @_SectionBuilder<Key> sectionBy sectioning: (
+    @_RequiredSectionBuilder<Key> sectionBy sectioning: (
       From.TableColumns, Joins.TableColumns
     ) -> _Sectioning<Key>
   ) throws -> ResultsSectionCollection<QueryValue.QueryOutput, Key.QueryOutput>
