@@ -10,6 +10,8 @@
     package let databaseScope: CKDatabase.Scope
     let _container = IsolatedWeakVar<MockCloudContainer>()
     let dataManager = Dependency(\.dataManager)
+    let now = Dependency(\.currentTime.now)
+    let uuid = Dependency(\.uuid)
     let clock: AnyClock<Duration>
 
     package struct State {
@@ -17,17 +19,21 @@
       package var storage: [CKRecordZone.ID: Zone] = [:]
       var assets: [AssetID: Data] = [:]
       var deletedRecords: [(CKRecord.ID, CKRecord.RecordType)] = []
+      package var quota: Int
       package var rateLimit: Int
       package var rateLimitDuration: Duration
       fileprivate var requestTimestamps: [AnyClock<Duration>.Instant] = []
+      package var fetchedRecordIDs: [CKRecord.ID] = []
       mutating func nextRecordChangeTag() -> Int {
         lastRecordChangeTag += 1
         return lastRecordChangeTag
       }
       init(
+        quota: Int = .max,
         rateLimit: Int,
         rateLimitDuration: Duration
       ) {
+        self.quota = quota
         self.rateLimit = rateLimit
         self.rateLimitDuration = rateLimitDuration
       }
@@ -45,13 +51,20 @@
 
     package init(
       databaseScope: CKDatabase.Scope,
+      quota: Int = .max,
       rateLimit: Int = .max,
       rateLimitDuration: Duration = .seconds(1)
     ) {
       self.databaseScope = databaseScope
       @Dependency(\.cloudKitClock) var clock
       self.clock = AnyClock(clock)
-      self.state = LockIsolated(State(rateLimit: rateLimit, rateLimitDuration: rateLimitDuration))
+      self.state = LockIsolated(
+        State(
+          quota: quota,
+          rateLimit: rateLimit,
+          rateLimitDuration: rateLimitDuration
+        )
+      )
     }
 
     package func set(container: MockCloudContainer) {
@@ -95,11 +108,14 @@
             for key in record.allKeys() {
               guard let assetData = state.assets[AssetID(recordID: record.recordID, key: key)]
               else { continue }
-              let url = dataManager.wrappedValue.temporaryDirectory.appending(path: UUID().uuidString)
+              let url = dataManager.wrappedValue.temporaryDirectory.appending(
+                path: uuid.wrappedValue().uuidString
+              )
               try dataManager.wrappedValue.save(assetData, to: url)
               record[key] = CKAsset(fileURL: url)
             }
 
+            state.fetchedRecordIDs.append(recordID)
             return record
           }
         }
@@ -209,6 +225,9 @@
 
               guard let databaseCopy = recordToSave.copy() as? CKRecord
               else { fatalError("Could not copy CKRecord.") }
+              databaseCopy._modificationDate = Date(
+                timeIntervalSinceReferenceDate: Double(now.wrappedValue)
+              )
               databaseCopy._recordChangeTag = state.nextRecordChangeTag()
 
               for key in databaseCopy.allKeys() {
@@ -234,6 +253,9 @@
                   as? CKRecord
               {
                 parentRecord._recordChangeTag = state.nextRecordChangeTag()
+                parentRecord._modificationDate = Date(
+                  timeIntervalSinceReferenceDate: Double(now.wrappedValue)
+                )
                 state.storage[parent.recordID.zoneID]?.records[parent.recordID] = parentRecord
               }
             }
@@ -335,6 +357,20 @@
             }
             deleteRecords(referencing: shareToDelete.recordID)
           }
+        }
+
+        // Emulate quotas by reverting all saves if the total number of records stored exceeds
+        // the quota.
+        guard state.storage.totalRecords <= state.quota
+        else {
+          state.storage = previousStorage
+          for saveSuccessRecordID in saveResults.keys {
+            saveResults[saveSuccessRecordID] = .failure(CKError(.quotaExceeded))
+          }
+          for deleteSuccessRecordID in deleteResults.keys {
+            state.storage[deleteSuccessRecordID.zoneID]?.records[deleteSuccessRecordID] = nil
+          }
+          return (saveResults: saveResults, deleteResults: deleteResults)
         }
 
         guard atomically
@@ -457,4 +493,12 @@
     }
   }
 
+  @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+  extension [CKRecordZone.ID: MockCloudDatabase.Zone] {
+    fileprivate var totalRecords: Int {
+      values.reduce(into: 0) { total, zone in
+        total += zone.records.count
+      }
+    }
+  }
 #endif
