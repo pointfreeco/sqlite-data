@@ -60,6 +60,10 @@ public struct FetchSubscription: Sendable {
 
   /// Cancels the database observation of the associated ``FetchAll``, ``FetchOne``, or ``Fetch``.
   public func cancel() {
-    cancellable.value?.cancel()
+    if let task = cancellable.value {
+      task.cancel()
+    } else {
+      onCancel()
+    }
   }
 }
