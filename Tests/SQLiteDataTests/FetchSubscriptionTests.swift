@@ -53,6 +53,33 @@ import Testing
     #expect(didComplete.value)
   }
 
+  @Test func cancelWithoutAwaitingTask() async throws {
+    @FetchAll var records: [Record]
+
+    let subscription = try await $records.load(Record.all)
+    subscription.cancel()
+
+    try await database.write { db in
+      try Record.insert { Record.Draft() }.execute(db)
+    }
+    try await $records.load()
+    #expect(records.count == 0)
+  }
+
+  @Test func staleCancelWithoutAwaitingTaskDoesNotStopNewerLoad() async throws {
+    @FetchAll var records: [Record]
+
+    let firstSubscription = try await $records.load(Record.all)
+    try await $records.load(Record.where { $0.id > 0 })
+    firstSubscription.cancel()
+
+    try await database.write { db in
+      try Record.insert { Record.Draft() }.execute(db)
+    }
+    try await $records.load()
+    #expect(records.count == 1)
+  }
+
   @Test func staleCancellationDoesNotStopNewerLoad() async throws {
     @FetchAll var records: [Record]
 
