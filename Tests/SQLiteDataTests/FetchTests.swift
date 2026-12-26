@@ -65,6 +65,16 @@ struct FetchTests {
     try await $record.load()
     #expect(record == nil)
   }
+
+  @Test func fetchCount() throws {
+    try database.read { db in
+      try #expect(Record.fetchCount(db) == 3)
+      try #expect(Record.none.fetchCount(db) == 0)
+      try #expect(Record.limit(2).fetchCount(db) == 2)
+      try #expect(Record.limit(2, offset: 2).fetchCount(db) == 1)
+      try #expect(Record.group { $0.id > 1 }.fetchCount(db) == 2)
+    }
+  }
 }
 
 @Table

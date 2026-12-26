@@ -147,8 +147,12 @@ extension SelectStatement where QueryValue == (), Joins == () {
   /// - Returns: The number of rows fetched by the query.
   @inlinable
   public func fetchCount(_ db: Database) throws -> Int {
-    let query = asSelect().count()
-    return try query.fetchOne(db) ?? 0
+    let query = asSelect().query
+    guard !query.isEmpty else { return 0 }
+    return try QueryValueCursor<Int>(
+      db: db, query: "SELECT count(*) FROM (\(query)) ORDER BY 1", cached: true
+    )
+    .next() ?? 0
   }
 }
 
