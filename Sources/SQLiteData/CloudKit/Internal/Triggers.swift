@@ -429,9 +429,11 @@
     defaultZone: CKRecordZone,
     privateTables: [any SynchronizableTable]
   ) -> some StructuredQueriesCore.Statement<Never> {
+    // NB: Private records are never shared, so the permissions of a parent's share do not apply.
+    let isPrivate = privateTables.contains(where: { $0.base.tableName == Base.tableName })
     let (parentRecordPrimaryKey, parentRecordType, _, _) = parentFields(
       alias: alias,
-      parentForeignKey: parentForeignKey,
+      parentForeignKey: isPrivate ? nil : parentForeignKey,
       defaultZone: defaultZone,
       privateTables: privateTables
     )
