@@ -581,7 +581,20 @@
       else { return }
       async let `private`: Void = privateSyncEngine.fetchChanges(options)
       async let shared: Void = sharedSyncEngine.fetchChanges(options)
-      _ = try await (`private`, shared)
+      var firstError: (any Error)?
+      do {
+        try await `private`
+      } catch {
+        firstError = error
+      }
+      do {
+        try await shared
+      } catch {
+        firstError = firstError ?? error
+      }
+      if let firstError {
+        throw firstError
+      }
     }
 
     /// Sends pending local changes to the server.
@@ -609,7 +622,20 @@
       }
       async let `private`: Void = privateSyncEngine.sendChanges(options)
       async let shared: Void = sharedSyncEngine.sendChanges(options)
-      _ = try await (`private`, shared)
+      var firstError: (any Error)?
+      do {
+        try await `private`
+      } catch {
+        firstError = error
+      }
+      do {
+        try await shared
+      } catch {
+        firstError = firstError ?? error
+      }
+      if let firstError {
+        throw firstError
+      }
     }
 
     /// Synchronizes local and remote pending changes.
@@ -626,8 +652,21 @@
       fetchOptions: CKSyncEngine.FetchChangesOptions = CKSyncEngine.FetchChangesOptions(),
       sendOptions: CKSyncEngine.SendChangesOptions = CKSyncEngine.SendChangesOptions()
     ) async throws {
-      try await sendChanges(sendOptions)
-      try await fetchChanges(fetchOptions)
+      var firstError: (any Error)?
+      do {
+        try await sendChanges(sendOptions)
+      } catch {
+        firstError = error
+      }
+      try Task.checkCancellation()
+      do {
+        try await fetchChanges(fetchOptions)
+      } catch {
+        firstError = firstError ?? error
+      }
+      if let firstError {
+        throw firstError
+      }
     }
 
     private func cacheUserTables(recordTypes: [RecordType]) async throws {
