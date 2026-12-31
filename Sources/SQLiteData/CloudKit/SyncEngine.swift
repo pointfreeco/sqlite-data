@@ -438,17 +438,33 @@
     /// All edits made after stopping the sync engine will not be synchronized to CloudKit.
     /// You must start the sync engine again using ``start()`` to synchronize the changes.
     public func stop() {
-      guard isRunning else { return }
+      let (shouldNotify, waiters) = syncEngines.withValue {
+        engines -> (Bool, [CheckedContinuation<Task<Void, Never>?, Never>]) in
+        if engines.isRunning {
+          return (true, [])
+        }
+        if engines.isStarting {
+          return (false, engines.stop())
+        }
+        return (false, [])
+      }
+      for waiter in waiters {
+        waiter.resume(returning: nil)
+      }
+      guard shouldNotify else { return }
       #if DEBUG && canImport(DeveloperToolsSupport)
         previewTimerTask.withValue {
           $0?.cancel()
           $0 = nil
         }
       #endif
-      observationRegistrar.withMutation(of: self, keyPath: \.isRunning) {
+      let remainingWaiters = observationRegistrar.withMutation(of: self, keyPath: \.isRunning) {
         syncEngines.withValue {
-          $0 = SyncEngines()
+          $0.stop()
         }
+      }
+      for waiter in remainingWaiters {
+        waiter.resume(returning: nil)
       }
     }
 
@@ -461,105 +477,161 @@
     }
 
     private func start() throws -> Task<Void, Never> {
-      guard !isRunning else { return Task {} }
-      observationRegistrar.withMutation(of: self, keyPath: \.isRunning) {
-        syncEngines.withValue {
-          let (privateSyncEngine, sharedSyncEngine) = defaultSyncEngines(metadatabase, self)
-          $0 = SyncEngines(
-            private: privateSyncEngine,
-            shared: sharedSyncEngine
-          )
+      enum StartAction {
+        case alreadyRunning
+        case wait(generation: UInt64)
+        case begin(generation: UInt64)
+      }
+      let action = syncEngines.withValue { engines -> StartAction in
+        if engines.isStarting {
+          return .wait(generation: engines.generation)
         }
+        if engines.isRunning {
+          return .alreadyRunning
+        }
+        return .begin(generation: engines.beginStarting())
       }
-
-      let previousRecordTypes = try metadatabase.read { db in
-        try RecordType.all.fetchAll(db)
-      }
-      let currentRecordTypes = try userDatabase.read { db in
-        let namesAndSchemas =
-          try SQLiteSchema
-          .where {
-            $0.type.eq(#bind(.table))
-              && $0.tableName.in(tables.map { $0.base.tableName })
-          }
-          .fetchAll(db)
-        return try namesAndSchemas.compactMap { schema -> RecordType? in
-          guard let sql = schema.sql, let table = tablesByName[schema.name]
-          else { return nil }
-          func open<T>(_: some SynchronizableTable<T>) throws -> RecordType {
-            try RecordType(
-              tableName: schema.name,
-              schema: sql,
-              tableInfo: Set(
-                PragmaTableInfo<T>
-                  .select {
-                    TableInfo.Columns(
-                      defaultValue: $0.defaultValue,
-                      isPrimaryKey: $0.isPrimaryKey,
-                      name: $0.name,
-                      isNotNull: $0.isNotNull,
-                      type: $0.type
-                    )
-                  }
-                  .fetchAll(db)
+      switch action {
+      case .alreadyRunning:
+        return Task {}
+      case .wait(let generation):
+        return Task {
+          let startTask = await withCheckedContinuation { continuation in
+            let (resumeImmediately, isSameGenerationRunning) = syncEngines.withValue {
+              engines -> (Bool, Bool) in
+              if engines.isStarting, engines.generation == generation {
+                engines.addStartWaiter(continuation)
+                return (false, false)
+              }
+              return (true, engines.isRunning && engines.generation == generation)
+            }
+            if resumeImmediately {
+              continuation.resume(
+                returning: isSameGenerationRunning ? self.startTask.withValue(\.self) : nil
               )
-            )
+            }
           }
-          return try open(table)
+          await startTask?.value
         }
-      }
-      let previousRecordTypeByTableName = Dictionary(
-        uniqueKeysWithValues: previousRecordTypes.map {
-          ($0.tableName, $0)
+      case .begin(let generation):
+        var publishedStartTask: Task<Void, Never>?
+        defer {
+          let waiters = syncEngines.withValue {
+            engines -> [CheckedContinuation<Task<Void, Never>?, Never>] in
+            guard engines.generation == generation else { return [] }
+            return engines.finishStarting()
+          }
+          for waiter in waiters {
+            waiter.resume(returning: publishedStartTask)
+          }
         }
-      )
-      let currentRecordTypeByTableName = Dictionary(
-        uniqueKeysWithValues: currentRecordTypes.map {
-          ($0.tableName, $0)
-        }
-      )
 
-      #if DEBUG && canImport(DeveloperToolsSupport)
-        @Dependency(\.context) var context
-        @Dependency(\.continuousClock) var clock
-        if context == .preview {
-          previewTimerTask.withValue {
-            $0?.cancel()
-            $0 = Task { @Sendable [weak self] in
-              await withErrorReporting {
-                while true {
-                  guard let self else { break }
-                  try await clock.sleep(for: .seconds(1))
-                  try await self.syncChanges()
+        let (privateSyncEngine, sharedSyncEngine) = defaultSyncEngines(metadatabase, self)
+        guard syncEngines.withValue({ $0.isStarting && $0.generation == generation })
+        else { return Task {} }
+
+        let didInstall = observationRegistrar.withMutation(of: self, keyPath: \.isRunning) {
+          syncEngines.withValue { engines -> Bool in
+            guard engines.isStarting, engines.generation == generation else { return false }
+            engines.setEngines(private: privateSyncEngine, shared: sharedSyncEngine)
+            return true
+          }
+        }
+        guard didInstall else { return Task {} }
+
+        let previousRecordTypes = try metadatabase.read { db in
+          try RecordType.all.fetchAll(db)
+        }
+        let currentRecordTypes = try userDatabase.read { db in
+          let namesAndSchemas =
+            try SQLiteSchema
+            .where {
+              $0.type.eq(#bind(.table))
+                && $0.tableName.in(tables.map { $0.base.tableName })
+            }
+            .fetchAll(db)
+          return try namesAndSchemas.compactMap { schema -> RecordType? in
+            guard let sql = schema.sql, let table = tablesByName[schema.name]
+            else { return nil }
+            func open<T>(_: some SynchronizableTable<T>) throws -> RecordType {
+              try RecordType(
+                tableName: schema.name,
+                schema: sql,
+                tableInfo: Set(
+                  PragmaTableInfo<T>
+                    .select {
+                      TableInfo.Columns(
+                        defaultValue: $0.defaultValue,
+                        isPrimaryKey: $0.isPrimaryKey,
+                        name: $0.name,
+                        isNotNull: $0.isNotNull,
+                        type: $0.type
+                      )
+                    }
+                    .fetchAll(db)
+                )
+              )
+            }
+            return try open(table)
+          }
+        }
+        let previousRecordTypeByTableName = Dictionary(
+          uniqueKeysWithValues: previousRecordTypes.map {
+            ($0.tableName, $0)
+          }
+        )
+        let currentRecordTypeByTableName = Dictionary(
+          uniqueKeysWithValues: currentRecordTypes.map {
+            ($0.tableName, $0)
+          }
+        )
+
+        guard syncEngines.withValue({ $0.generation == generation })
+        else { return Task {} }
+
+        #if DEBUG && canImport(DeveloperToolsSupport)
+          @Dependency(\.context) var context
+          @Dependency(\.continuousClock) var clock
+          if context == .preview {
+            previewTimerTask.withValue {
+              $0?.cancel()
+              $0 = Task { @Sendable [weak self] in
+                await withErrorReporting {
+                  while true {
+                    guard let self else { break }
+                    try await clock.sleep(for: .seconds(1))
+                    try await self.syncChanges()
+                  }
                 }
               }
             }
           }
-        }
-      #endif
-      let startTask = Task<Void, Never> {
-        await withErrorReporting(.sqliteDataCloudKitFailure) {
-          guard try await container.accountStatus() == .available
-          else { return }
-          syncEngines.withValue {
-            $0.private?.state.add(pendingDatabaseChanges: [.saveZone(defaultZone)])
+        #endif
+        let startTask = Task<Void, Never> {
+          await withErrorReporting(.sqliteDataCloudKitFailure) {
+            guard try await container.accountStatus() == .available
+            else { return }
+            syncEngines.withValue {
+              $0.private?.state.add(pendingDatabaseChanges: [.saveZone(defaultZone)])
+            }
+            try await uploadRecordsToCloudKit(
+              previousRecordTypeByTableName: previousRecordTypeByTableName,
+              currentRecordTypeByTableName: currentRecordTypeByTableName
+            )
+            try await updateLocalFromSchemaChange(
+              previousRecordTypeByTableName: previousRecordTypeByTableName,
+              currentRecordTypeByTableName: currentRecordTypeByTableName
+            )
+            try await cacheUserTables(recordTypes: currentRecordTypes)
           }
-          try await uploadRecordsToCloudKit(
-            previousRecordTypeByTableName: previousRecordTypeByTableName,
-            currentRecordTypeByTableName: currentRecordTypeByTableName
-          )
-          try await updateLocalFromSchemaChange(
-            previousRecordTypeByTableName: previousRecordTypeByTableName,
-            currentRecordTypeByTableName: currentRecordTypeByTableName
-          )
-          try await cacheUserTables(recordTypes: currentRecordTypes)
         }
+        self.startTask.withValue {
+          $0?.cancel()
+          $0 = startTask
+        }
+        publishedStartTask = startTask
+        return startTask
       }
-      self.startTask.withValue {
-        $0?.cancel()
-        $0 = startTask
-      }
-      return startTask
     }
 
     /// Fetches pending remote changes from the server.
@@ -2346,7 +2418,10 @@
 
   @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
   package struct SyncEngines {
-    private let rawValue: (private: any SyncEngineProtocol, shared: any SyncEngineProtocol)?
+    private var rawValue: (private: any SyncEngineProtocol, shared: any SyncEngineProtocol)?
+    private(set) var isStarting = false
+    private(set) var generation: UInt64 = 0
+    private var startWaiters: [CheckedContinuation<Task<Void, Never>?, Never>] = []
     init() {
       rawValue = nil
     }
@@ -2355,6 +2430,31 @@
     }
     var isRunning: Bool {
       rawValue != nil
+    }
+    mutating func beginStarting() -> UInt64 {
+      isStarting = true
+      return generation
+    }
+    mutating func setEngines(
+      private: any SyncEngineProtocol,
+      shared: any SyncEngineProtocol
+    ) {
+      rawValue = (`private`, shared)
+    }
+    mutating func addStartWaiter(_ continuation: CheckedContinuation<Task<Void, Never>?, Never>) {
+      startWaiters.append(continuation)
+    }
+    mutating func finishStarting() -> [CheckedContinuation<Task<Void, Never>?, Never>] {
+      isStarting = false
+      defer { startWaiters.removeAll() }
+      return startWaiters
+    }
+    mutating func stop() -> [CheckedContinuation<Task<Void, Never>?, Never>] {
+      rawValue = nil
+      isStarting = false
+      generation &+= 1
+      defer { startWaiters.removeAll() }
+      return startWaiters
     }
     package var `private`: (any SyncEngineProtocol)? {
       guard let `private` = rawValue?.private
