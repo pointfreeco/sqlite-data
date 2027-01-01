@@ -46,6 +46,8 @@
     private let pendingRecordZoneChangesObserver =
       LockIsolated<PendingRecordZoneChangesObserver?>(nil)
     private let hasUncommittedPendingRecordZoneChanges = LockIsolated(false)
+    private let handedOffPendingRecordZoneChangeRowIDs =
+      LockIsolated<[CKDatabase.Scope: Set<Int64>]>([:])
     private let activityCounts = LockIsolated(ActivityCounts())
     private let startTask = LockIsolated<Task<Void, Never>?>(nil)
     private let quotaExceeded = LockIsolated([CKDatabase.Scope.private: false, .shared: false])
@@ -450,6 +452,7 @@
           $0 = SyncEngines()
         }
       }
+      handedOffPendingRecordZoneChangeRowIDs.withValue { $0.removeAll() }
     }
 
     /// Determines if the sync engine is currently running or not.
@@ -657,47 +660,117 @@
     }
 
     private func enqueueLocallyPendingChanges(scope: CKDatabase.Scope? = nil) async throws {
-      let pendingRecordZoneChanges = try await userDatabase.write { db in
-        try takePendingRecordZoneChanges(scope: scope, db: db)
+      // NB: Use `write` rather than `read` to serialize `rowid` handoff against
+      // `handleStateUpdate`'s atomic deletion and SQLite `rowid` reuse.
+      try await userDatabase.write { db in
+        try handOffPendingRecordZoneChanges(scope: scope, db: db)
       }
-      addToSyncEngines(pendingRecordZoneChanges: pendingRecordZoneChanges)
     }
 
-    private func takePendingRecordZoneChanges(
+    private func handOffPendingRecordZoneChanges(
       scope: CKDatabase.Scope?,
       db: Database
-    ) throws -> [CKSyncEngine.PendingRecordZoneChange] {
+    ) throws {
       let scopedPendingRecordZoneChanges = PendingRecordZoneChange.where {
         $0.databaseScope.is(#bind(scope))
+          .or($0.databaseScope.is(nil))
           .or(#bind(scope, as: CKDatabase.Scope?.RawRepresentation.self).is(nil))
       }
-      let changes =
+      let rows =
         try scopedPendingRecordZoneChanges
         .order { _ in #sql("rowid") }
-        .select(\.pendingRecordZoneChange)
+        .select {
+          (#sql("rowid", as: Int64.self), $0.pendingRecordZoneChange, $0.databaseScope)
+        }
         .fetchAll(db)
-      try scopedPendingRecordZoneChanges.delete().execute(db)
-      return changes
-    }
-
-    private func addToSyncEngines(
-      pendingRecordZoneChanges: [CKSyncEngine.PendingRecordZoneChange]
-    ) {
-      guard !pendingRecordZoneChanges.isEmpty
+      guard !rows.isEmpty
       else { return }
-      let changesByScope = [CKDatabase.Scope?: _](grouping: pendingRecordZoneChanges) {
-        switch $0 {
-        case .deleteRecord(let recordID), .saveRecord(let recordID):
-          recordID.zoneID.ownerName == CKCurrentUserDefaultName
-            ? CKDatabase.Scope.private
-            : .shared
-        @unknown default:
-          nil
+
+      let alreadyHandedOffRowIDs: Set<Int64> = handedOffPendingRecordZoneChangeRowIDs.withValue {
+        if let scope {
+          return $0[scope] ?? []
+        } else {
+          return $0.values.reduce(into: Set<Int64>()) { $0.formUnion($1) }
         }
       }
-      syncEngines.withValue {
-        $0.private?.state.add(pendingRecordZoneChanges: changesByScope[.private] ?? [])
-        $0.shared?.state.add(pendingRecordZoneChanges: changesByScope[.shared] ?? [])
+
+      var changesByScope:
+        [CKDatabase.Scope: [(rowID: Int64, change: CKSyncEngine.PendingRecordZoneChange)]] = [:]
+      for (rowID, change, databaseScope) in rows {
+        guard !alreadyHandedOffRowIDs.contains(rowID)
+        else { continue }
+        guard let effectiveScope = databaseScope ?? change.id?.zoneID.databaseScope
+        else { continue }
+        if let scope, effectiveScope != scope {
+          continue
+        }
+        changesByScope[effectiveScope, default: []].append((rowID: rowID, change: change))
+      }
+
+      guard !changesByScope.isEmpty
+      else { return }
+
+      let privateRows = changesByScope[.private] ?? []
+      let sharedRows = changesByScope[.shared] ?? []
+      syncEngines.withValue { syncEngines in
+        if let privateEngine = syncEngines.private, !privateRows.isEmpty {
+          privateEngine.state.add(pendingRecordZoneChanges: privateRows.map(\.change))
+          handedOffPendingRecordZoneChangeRowIDs.withValue {
+            $0[.private, default: []].formUnion(privateRows.map(\.rowID))
+          }
+        }
+        if let sharedEngine = syncEngines.shared, !sharedRows.isEmpty {
+          sharedEngine.state.add(pendingRecordZoneChanges: sharedRows.map(\.change))
+          handedOffPendingRecordZoneChangeRowIDs.withValue {
+            $0[.shared, default: []].formUnion(sharedRows.map(\.rowID))
+          }
+        }
+      }
+    }
+
+    package func snapshotHandedOffPendingRecordZoneChangeRowIDs(
+      scope: CKDatabase.Scope
+    ) -> Set<Int64> {
+      handedOffPendingRecordZoneChangeRowIDs.withValue {
+        $0[scope] ?? []
+      }
+    }
+
+    package func acknowledgeHandedOffPendingRecordZoneChanges(
+      rowIDs: Set<Int64>,
+      scope: CKDatabase.Scope
+    ) async {
+      guard !rowIDs.isEmpty
+      else { return }
+      await withErrorReporting(.sqliteDataCloudKitFailure) {
+        try await userDatabase.write { db in
+          try self.deleteAcknowledgedPendingRecordZoneChanges(
+            rowIDs: rowIDs,
+            scope: scope,
+            db: db
+          )
+        }
+      }
+    }
+
+    private func deleteAcknowledgedPendingRecordZoneChanges(
+      rowIDs: Set<Int64>,
+      scope: CKDatabase.Scope,
+      db: Database
+    ) throws {
+      guard !rowIDs.isEmpty
+      else { return }
+      let sortedRowIDs = rowIDs.sorted()
+      for startIndex in stride(from: 0, to: sortedRowIDs.count, by: 500) {
+        let endIndex = min(startIndex + 500, sortedRowIDs.count)
+        let chunk = Array(sortedRowIDs[startIndex..<endIndex])
+        try PendingRecordZoneChange
+          .where { _ in #sql("rowid", as: Int64.self).in(chunk) }
+          .delete()
+          .execute(db)
+      }
+      handedOffPendingRecordZoneChangeRowIDs.withValue {
+        $0[scope]?.subtract(rowIDs)
       }
     }
 
@@ -732,10 +805,9 @@
       guard hasPendingRecordZoneChanges, isRunning
       else { return }
       withErrorReporting(.sqliteDataCloudKitFailure) {
-        let pendingRecordZoneChanges = try $_isSynchronizingChanges.withValue(true) {
-          try takePendingRecordZoneChanges(scope: nil, db: db)
+        try $_isSynchronizingChanges.withValue(true) {
+          try handOffPendingRecordZoneChanges(scope: nil, db: db)
         }
-        addToSyncEngines(pendingRecordZoneChanges: pendingRecordZoneChanges)
       }
     }
 
@@ -857,6 +929,7 @@
       }
       try metadatabase.erase()
       try migrate(metadatabase: metadatabase)
+      handedOffPendingRecordZoneChangeRowIDs.withValue { $0.removeAll() }
     }
 
     /// Deletes synchronized data locally on device and restarts the sync engine.
@@ -1443,15 +1516,22 @@
       stateSerialization: CKSyncEngine.State.Serialization,
       syncEngine: any SyncEngineProtocol
     ) async {
+      let scope = syncEngine.database.databaseScope
+      let acknowledgedRowIDs = snapshotHandedOffPendingRecordZoneChangeRowIDs(scope: scope)
       await withErrorReporting(.sqliteDataCloudKitFailure) {
         try await userDatabase.write { db in
           try StateSerialization.upsert {
             StateSerialization.Draft(
-              scope: syncEngine.database.databaseScope,
+              scope: scope,
               data: stateSerialization
             )
           }
           .execute(db)
+          try self.deleteAcknowledgedPendingRecordZoneChanges(
+            rowIDs: acknowledgedRowIDs,
+            scope: scope,
+            db: db
+          )
         }
       }
     }
