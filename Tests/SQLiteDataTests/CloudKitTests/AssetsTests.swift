@@ -479,6 +479,446 @@
       }
 
       @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test(.bug("https://github.com/pointfreeco/sqlite-data/issues/584"))
+      func conflictRetryWhoseServerAssetFileIsMissing_NotNullBlob() async throws {
+        try await seedRemindersListWithAsset()
+
+        // Another device saves a newer asset.
+        let fileURL = URL(fileURLWithPath: UUID().uuidString)
+        try inMemoryDataManager.save(Data("other-device-image".utf8), to: fileURL)
+        let record = try syncEngine.private.database.record(
+          for: RemindersListAsset.recordID(for: 1)
+        )
+        record.setAsset(CKAsset(fileURL: fileURL), forKey: "coverImage", at: 60)
+        let modificationCallback = try syncEngine.modifyRecords(scope: .private, saving: [record])
+
+        // This device has an older, unsent edit.
+        try await withDependencies { $0.currentTime.now += 30 } operation: {
+          try await userDatabase.userWrite { db in
+            try RemindersListAsset.find(1)
+              .update { $0.coverImage = #bind(Data("local-edit".utf8)) }
+              .execute(db)
+          }
+        }
+        // The newer asset's file isn't loadable on this device (as on CKError.serverRecord).
+        inMemoryDataManager.storage.withValue { $0[fileURL] = nil }
+
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+        await modificationCallback.notify()
+
+        let local = try await userDatabase.read { db in
+          try RemindersListAsset.find(1).fetchOne(db)
+        }
+        #expect(local?.coverImage == Data("other-device-image".utf8))
+        #expect(try cloudKitCoverImage(remindersListID: 1) == Data("other-device-image".utf8))
+      }
+
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test(.bug("https://github.com/pointfreeco/sqlite-data/issues/584"))
+      func fetchWhoseServerAssetFileIsMissing_NotNullBlob() async throws {
+        try await seedRemindersListWithAsset()
+
+        let fileURL = URL(fileURLWithPath: UUID().uuidString)
+        try inMemoryDataManager.save(Data("other-device-image".utf8), to: fileURL)
+        let record = try syncEngine.private.database.record(
+          for: RemindersListAsset.recordID(for: 1)
+        )
+        record.setAsset(CKAsset(fileURL: fileURL), forKey: "coverImage", at: 60)
+        _ = try syncEngine.modifyRecords(scope: .private, saving: [record])
+
+        inMemoryDataManager.storage.withValue { $0[fileURL] = nil }
+        await syncEngine.handleFetchedRecordZoneChanges(
+          modifications: [record],
+          syncEngine: syncEngine.private
+        )
+
+        let local = try await userDatabase.read { db in
+          try RemindersListAsset.find(1).fetchOne(db)
+        }
+        #expect(local?.coverImage == Data("other-device-image".utf8))
+      }
+
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test(.bug("https://github.com/pointfreeco/sqlite-data/issues/584"))
+      func conflictRetryWhoseServerAssetFileIsMissing_NullableBlob_OtherColumnConflict()
+        async throws
+      {
+        let (customDB, customContainer, customSyncEngine) = try await makeCustomAssetSyncEngine(
+          schema: """
+            CREATE TABLE "nullableAssetItems" (
+              "id" INT PRIMARY KEY NOT NULL,
+              "title" TEXT NOT NULL DEFAULT '',
+              "coverImage" BLOB
+            ) STRICT
+            """,
+          tables: NullableAssetItem.self
+        )
+
+        try await customDB.userWrite { db in
+          try NullableAssetItem.insert {
+            NullableAssetItem(id: 1, title: "v1", coverImage: Data("image".utf8))
+          }
+          .execute(db)
+        }
+        try await customSyncEngine.processPendingRecordZoneChanges(scope: .private)
+
+        // Another device updates only `title` (leaving `coverImage` untouched).
+        let serverRecord = try customContainer.privateCloudDatabase.record(
+          for: NullableAssetItem.recordID(for: 1)
+        )
+        serverRecord.setValue("server-v2", forKey: "title", at: 60)
+        let modificationCallback = try customSyncEngine.modifyRecords(
+          scope: .private,
+          saving: [serverRecord]
+        )
+
+        // This device updates `title` locally (leaving `coverImage` untouched).
+        try await withDependencies { $0.currentTime.now += 30 } operation: {
+          try await customDB.userWrite { db in
+            try NullableAssetItem.find(1)
+              .update { $0.title = "local-v2" }
+              .execute(db)
+          }
+        }
+
+        // Evict the server record's asset file to simulate CKError.serverRecord having no file on disk.
+        if let assetURL = (serverRecord["coverImage"] as? CKAsset)?.fileURL {
+          inMemoryDataManager.storage.withValue { $0[assetURL] = nil }
+        }
+
+        try await customSyncEngine.processPendingRecordZoneChanges(scope: .private)
+        try await customSyncEngine.processPendingRecordZoneChanges(scope: .private)
+        await modificationCallback.notify()
+
+        let local = try await customDB.read { db in
+          try NullableAssetItem.find(1).fetchOne(db)
+        }
+        #expect(local?.title == "server-v2")
+        #expect(local?.coverImage == Data("image".utf8))
+
+        let finalServerRecord = try customContainer.privateCloudDatabase.record(
+          for: NullableAssetItem.recordID(for: 1)
+        )
+        let serverBytes = (finalServerRecord["coverImage"] as? CKAsset)?.fileURL
+          .flatMap { url in inMemoryDataManager.storage.withValue { $0[url] } }
+        #expect(serverBytes == Data("image".utf8))
+        #expect(customSyncEngine.private.state.pendingRecordZoneChanges.isEmpty)
+      }
+
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test(.bug("https://github.com/pointfreeco/sqlite-data/issues/584"))
+      func conflictRetryWhoseServerAssetFileIsMissing_NullableBlob_NewerServerAsset() async throws {
+        let (customDB, customContainer, customSyncEngine) = try await makeCustomAssetSyncEngine(
+          schema: """
+            CREATE TABLE "nullableAssetItems" (
+              "id" INT PRIMARY KEY NOT NULL,
+              "title" TEXT NOT NULL DEFAULT '',
+              "coverImage" BLOB
+            ) STRICT
+            """,
+          tables: NullableAssetItem.self
+        )
+
+        try await customDB.userWrite { db in
+          try NullableAssetItem.insert {
+            NullableAssetItem(id: 1, title: "v1", coverImage: Data("image".utf8))
+          }
+          .execute(db)
+        }
+        try await customSyncEngine.processPendingRecordZoneChanges(scope: .private)
+
+        // Another device saves a newer asset.
+        let fileURL = URL(fileURLWithPath: UUID().uuidString)
+        try inMemoryDataManager.save(Data("other-device-image".utf8), to: fileURL)
+        let serverRecord = try customContainer.privateCloudDatabase.record(
+          for: NullableAssetItem.recordID(for: 1)
+        )
+        serverRecord.setAsset(CKAsset(fileURL: fileURL), forKey: "coverImage", at: 60)
+        let modificationCallback = try customSyncEngine.modifyRecords(
+          scope: .private,
+          saving: [serverRecord]
+        )
+
+        // This device has an older, unsent edit.
+        try await withDependencies { $0.currentTime.now += 30 } operation: {
+          try await customDB.userWrite { db in
+            try NullableAssetItem.find(1)
+              .update { $0.coverImage = #bind(Data("local-edit".utf8)) }
+              .execute(db)
+          }
+        }
+        inMemoryDataManager.storage.withValue { $0[fileURL] = nil }
+
+        try await customSyncEngine.processPendingRecordZoneChanges(scope: .private)
+        try await customSyncEngine.processPendingRecordZoneChanges(scope: .private)
+        await modificationCallback.notify()
+
+        let local = try await customDB.read { db in
+          try NullableAssetItem.find(1).fetchOne(db)
+        }
+        #expect(local?.coverImage == Data("other-device-image".utf8))
+
+        let finalServerRecord = try customContainer.privateCloudDatabase.record(
+          for: NullableAssetItem.recordID(for: 1)
+        )
+        let serverBytes = (finalServerRecord["coverImage"] as? CKAsset)?.fileURL
+          .flatMap { url in inMemoryDataManager.storage.withValue { $0[url] } }
+        #expect(serverBytes == Data("other-device-image".utf8))
+        #expect(customSyncEngine.private.state.pendingRecordZoneChanges.isEmpty)
+      }
+
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test(.bug("https://github.com/pointfreeco/sqlite-data/issues/584"))
+      func conflictRetryWhoseServerAssetFileIsMissing_DefaultEmptyBlob() async throws {
+        let (customDB, customContainer, customSyncEngine) = try await makeCustomAssetSyncEngine(
+          schema: """
+            CREATE TABLE "defaultEmptyAssetItems" (
+              "id" INT PRIMARY KEY NOT NULL,
+              "coverImage" BLOB NOT NULL ON CONFLICT REPLACE DEFAULT (x'')
+            ) STRICT
+            """,
+          tables: DefaultEmptyAssetItem.self
+        )
+
+        try await customDB.userWrite { db in
+          try DefaultEmptyAssetItem.insert {
+            DefaultEmptyAssetItem(id: 1, coverImage: Data("image".utf8))
+          }
+          .execute(db)
+        }
+        try await customSyncEngine.processPendingRecordZoneChanges(scope: .private)
+
+        // Another device saves a newer asset.
+        let fileURL = URL(fileURLWithPath: UUID().uuidString)
+        try inMemoryDataManager.save(Data("other-device-image".utf8), to: fileURL)
+        let serverRecord = try customContainer.privateCloudDatabase.record(
+          for: DefaultEmptyAssetItem.recordID(for: 1)
+        )
+        serverRecord.setAsset(CKAsset(fileURL: fileURL), forKey: "coverImage", at: 60)
+        let modificationCallback = try customSyncEngine.modifyRecords(
+          scope: .private,
+          saving: [serverRecord]
+        )
+
+        // This device has an older, unsent edit.
+        try await withDependencies { $0.currentTime.now += 30 } operation: {
+          try await customDB.userWrite { db in
+            try DefaultEmptyAssetItem.find(1)
+              .update { $0.coverImage = #bind(Data("local-edit".utf8)) }
+              .execute(db)
+          }
+        }
+        inMemoryDataManager.storage.withValue { $0[fileURL] = nil }
+
+        try await customSyncEngine.processPendingRecordZoneChanges(scope: .private)
+        try await customSyncEngine.processPendingRecordZoneChanges(scope: .private)
+        await modificationCallback.notify()
+
+        let local = try await customDB.read { db in
+          try DefaultEmptyAssetItem.find(1).fetchOne(db)
+        }
+        #expect(local?.coverImage == Data("other-device-image".utf8))
+
+        let finalServerRecord = try customContainer.privateCloudDatabase.record(
+          for: DefaultEmptyAssetItem.recordID(for: 1)
+        )
+        let serverBytes = (finalServerRecord["coverImage"] as? CKAsset)?.fileURL
+          .flatMap { url in inMemoryDataManager.storage.withValue { $0[url] } }
+        #expect(serverBytes == Data("other-device-image".utf8))
+        #expect(customSyncEngine.private.state.pendingRecordZoneChanges.isEmpty)
+      }
+
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test(.bug("https://github.com/pointfreeco/sqlite-data/issues/584"))
+      func fetchWhoseServerAssetFileIsMissing_NullableAndDefaultEmptyBlob() async throws {
+        // Nullable BLOB plain fetch path
+        do {
+          let (customDB, customContainer, customSyncEngine) = try await makeCustomAssetSyncEngine(
+            schema: """
+              CREATE TABLE "nullableAssetItems" (
+                "id" INT PRIMARY KEY NOT NULL,
+                "title" TEXT NOT NULL DEFAULT '',
+                "coverImage" BLOB
+              ) STRICT
+              """,
+            tables: NullableAssetItem.self
+          )
+          try await customDB.userWrite { db in
+            try NullableAssetItem.insert {
+              NullableAssetItem(id: 1, title: "v1", coverImage: Data("image".utf8))
+            }
+            .execute(db)
+          }
+          try await customSyncEngine.processPendingRecordZoneChanges(scope: .private)
+
+          let fileURL = URL(fileURLWithPath: UUID().uuidString)
+          try inMemoryDataManager.save(Data("other-device-image".utf8), to: fileURL)
+          let serverRecord = try customContainer.privateCloudDatabase.record(
+            for: NullableAssetItem.recordID(for: 1)
+          )
+          serverRecord.setAsset(CKAsset(fileURL: fileURL), forKey: "coverImage", at: 60)
+          _ = try customSyncEngine.modifyRecords(
+            scope: .private,
+            saving: [serverRecord]
+          )
+
+          inMemoryDataManager.storage.withValue { $0[fileURL] = nil }
+          await customSyncEngine.handleFetchedRecordZoneChanges(
+            modifications: [serverRecord],
+            syncEngine: customSyncEngine.private
+          )
+
+          let local = try await customDB.read { db in
+            try NullableAssetItem.find(1).fetchOne(db)
+          }
+          #expect(local?.coverImage == Data("other-device-image".utf8))
+        }
+
+        // BLOB NOT NULL ON CONFLICT REPLACE DEFAULT (x'') plain fetch path
+        do {
+          let (customDB, customContainer, customSyncEngine) = try await makeCustomAssetSyncEngine(
+            schema: """
+              CREATE TABLE "defaultEmptyAssetItems" (
+                "id" INT PRIMARY KEY NOT NULL,
+                "coverImage" BLOB NOT NULL ON CONFLICT REPLACE DEFAULT (x'')
+              ) STRICT
+              """,
+            tables: DefaultEmptyAssetItem.self
+          )
+          try await customDB.userWrite { db in
+            try DefaultEmptyAssetItem.insert {
+              DefaultEmptyAssetItem(id: 1, coverImage: Data("image".utf8))
+            }
+            .execute(db)
+          }
+          try await customSyncEngine.processPendingRecordZoneChanges(scope: .private)
+
+          let fileURL = URL(fileURLWithPath: UUID().uuidString)
+          try inMemoryDataManager.save(Data("other-device-image".utf8), to: fileURL)
+          let serverRecord = try customContainer.privateCloudDatabase.record(
+            for: DefaultEmptyAssetItem.recordID(for: 1)
+          )
+          serverRecord.setAsset(CKAsset(fileURL: fileURL), forKey: "coverImage", at: 60)
+          _ = try customSyncEngine.modifyRecords(
+            scope: .private,
+            saving: [serverRecord]
+          )
+
+          inMemoryDataManager.storage.withValue { $0[fileURL] = nil }
+          await customSyncEngine.handleFetchedRecordZoneChanges(
+            modifications: [serverRecord],
+            syncEngine: customSyncEngine.private
+          )
+
+          let local = try await customDB.read { db in
+            try DefaultEmptyAssetItem.find(1).fetchOne(db)
+          }
+          #expect(local?.coverImage == Data("other-device-image".utf8))
+        }
+      }
+
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test(.bug("https://github.com/pointfreeco/sqlite-data/issues/584"))
+      func explicitAssetDeletionClearsNullableBlob() async throws {
+        let (customDB, customContainer, customSyncEngine) = try await makeCustomAssetSyncEngine(
+          schema: """
+            CREATE TABLE "nullableAssetItems" (
+              "id" INT PRIMARY KEY NOT NULL,
+              "title" TEXT NOT NULL DEFAULT '',
+              "coverImage" BLOB
+            ) STRICT
+            """,
+          tables: NullableAssetItem.self
+        )
+
+        try await customDB.userWrite { db in
+          try NullableAssetItem.insert {
+            NullableAssetItem(id: 1, title: "v1", coverImage: Data("image".utf8))
+          }
+          .execute(db)
+        }
+        try await customSyncEngine.processPendingRecordZoneChanges(scope: .private)
+
+        // Another device explicitly clears the nullable BLOB (`serverRecord["coverImage"] = nil`).
+        let serverRecord = try customContainer.privateCloudDatabase.record(
+          for: NullableAssetItem.recordID(for: 1)
+        )
+        serverRecord.removeValue(forKey: "coverImage", at: 60)
+        let modificationCallback = try customSyncEngine.modifyRecords(
+          scope: .private,
+          saving: [serverRecord]
+        )
+
+        // Also test on the conflict path: this device updates `title` locally.
+        try await withDependencies { $0.currentTime.now += 30 } operation: {
+          try await customDB.userWrite { db in
+            try NullableAssetItem.find(1)
+              .update { $0.title = "local-v2" }
+              .execute(db)
+          }
+        }
+
+        try await customSyncEngine.processPendingRecordZoneChanges(scope: .private)
+        try await customSyncEngine.processPendingRecordZoneChanges(scope: .private)
+        await modificationCallback.notify()
+
+        let local = try await customDB.read { db in
+          try NullableAssetItem.find(1).fetchOne(db)
+        }
+        #expect(local?.title == "local-v2")
+        #expect(local?.coverImage == nil)
+
+        let finalServerRecord = try customContainer.privateCloudDatabase.record(
+          for: NullableAssetItem.recordID(for: 1)
+        )
+        #expect(finalServerRecord["coverImage"] == nil)
+        #expect(customSyncEngine.private.state.pendingRecordZoneChanges.isEmpty)
+      }
+
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      private func makeCustomAssetSyncEngine<T: PrimaryKeyedTable & _SendableMetatype>(
+        schema: String,
+        tables: T.Type
+      ) async throws -> (UserDatabase, MockCloudContainer, SyncEngine)
+      where
+        T.PrimaryKey.QueryOutput: IdentifierStringConvertible,
+        T.TableColumns.PrimaryColumn: WritableTableColumnExpression
+      {
+        let url = URL.temporaryDirectory.appending(path: "\(UUID().uuidString).sqlite")
+        let database = try DatabasePool(path: url.path())
+        try await database.write { db in
+          try db.execute(sql: schema)
+        }
+        let userDB = UserDatabase(database: database)
+        let privateDatabase = MockCloudDatabase(databaseScope: .private)
+        let sharedDatabase = MockCloudDatabase(databaseScope: .shared)
+        let mockContainer = MockCloudContainer(
+          containerIdentifier: "iCloud.co.pointfree.Testing.\(UUID())",
+          privateCloudDatabase: privateDatabase,
+          sharedCloudDatabase: sharedDatabase
+        )
+        privateDatabase.set(container: mockContainer)
+        sharedDatabase.set(container: mockContainer)
+        let engine = try await SyncEngine(
+          container: mockContainer,
+          userDatabase: userDB,
+          tables: tables
+        )
+        let userRecordID = CKRecord.ID(recordName: "currentUser")
+        await engine.handleEvent(
+          .accountChange(changeType: .signIn(currentUser: userRecordID)),
+          syncEngine: engine.private
+        )
+        await engine.handleEvent(
+          .accountChange(changeType: .signIn(currentUser: userRecordID)),
+          syncEngine: engine.shared
+        )
+        try await engine.processPendingDatabaseChanges(scope: .private)
+        return (userDB, mockContainer, engine)
+      }
+
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
       private func seedRemindersListWithAsset() async throws {
         try await userDatabase.userWrite { db in
           try db.seed {
@@ -491,6 +931,57 @@
       }
 
       @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test(.bug("https://github.com/pointfreeco/sqlite-data/issues/584"))
+      func unrecoverableMissingAssetDoesNotWipeLocalBlob() async throws {
+        let (customDB, customContainer, customSyncEngine) = try await makeCustomAssetSyncEngine(
+          schema: """
+            CREATE TABLE "nullableAssetItems" (
+              "id" INT PRIMARY KEY NOT NULL,
+              "title" TEXT NOT NULL DEFAULT '',
+              "coverImage" BLOB
+            ) STRICT
+            """,
+          tables: NullableAssetItem.self
+        )
+
+        try await customDB.userWrite { db in
+          try NullableAssetItem.insert {
+            NullableAssetItem(id: 1, title: "v1", coverImage: Data("image".utf8))
+          }
+          .execute(db)
+        }
+        try await customSyncEngine.processPendingRecordZoneChanges(scope: .private)
+
+        // Simulate a fetched record whose CKAsset file is missing AND the server has no stored
+        // asset bytes (e.g., offline / asset unavailable when re-fetching).
+        let missingURL = URL(fileURLWithPath: UUID().uuidString)
+        try inMemoryDataManager.save(Data("other-device-image".utf8), to: missingURL)
+        let incomingRecord = try customContainer.privateCloudDatabase.record(
+          for: NullableAssetItem.recordID(for: 1)
+        )
+        incomingRecord.setAsset(CKAsset(fileURL: missingURL), forKey: "coverImage", at: 60)
+        inMemoryDataManager.storage.withValue { $0[missingURL] = nil }
+        // Make the account temporarily unavailable so the re-fetch fails.
+        customContainer._accountStatus.withValue { $0 = .temporarilyUnavailable }
+
+        await withKnownIssue {
+          await customSyncEngine.handleFetchedRecordZoneChanges(
+            modifications: [incomingRecord],
+            syncEngine: customSyncEngine.private
+          )
+        }
+
+        let local = try await customDB.read { db in
+          try NullableAssetItem.find(1).fetchOne(db)
+        }
+        #expect(local?.coverImage == Data("image".utf8))
+        let unsyncedCount = try await customSyncEngine.metadatabase.read { db in
+          try UnsyncedRecordID.fetchCount(db)
+        }
+        #expect(unsyncedCount == 1)
+      }
+
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
       private func cloudKitCoverImage(remindersListID: Int) throws -> Data? {
         let record = try container.privateCloudDatabase.record(
           for: RemindersListAsset.recordID(for: remindersListID)
@@ -500,5 +991,18 @@
         return inMemoryDataManager.storage.withValue { $0[fileURL] }
       }
     }
+  }
+
+  @Table
+  private struct NullableAssetItem: Equatable, Identifiable {
+    let id: Int
+    var title = ""
+    var coverImage: Data?
+  }
+
+  @Table
+  private struct DefaultEmptyAssetItem: Equatable, Identifiable {
+    let id: Int
+    var coverImage: Data
   }
 #endif

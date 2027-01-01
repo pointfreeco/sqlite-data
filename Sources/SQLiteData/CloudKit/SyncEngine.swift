@@ -1679,12 +1679,44 @@
         )
       }
 
+      let unreadableAssetRecordIDs = OrderedSet(
+        modifications.compactMap { record in
+          hasUnreadableAsset(record) ? record.recordID : nil
+        }
+      )
+      var refreshedRecords: [CKRecord.ID: CKRecord] = [:]
+      var unknownRecordIDs: Set<CKRecord.ID> = []
+      if !unreadableAssetRecordIDs.isEmpty {
+        await withErrorReporting(.sqliteDataCloudKitFailure) {
+          try await syncEngine.database.records(
+            for: Array(unreadableAssetRecordIDs)
+          ) { results in
+            for (recordID, result) in results {
+              switch result {
+              case .success(let record):
+                refreshedRecords[recordID] = record
+              case .failure(let error as CKError) where error.code == .unknownItem:
+                unknownRecordIDs.insert(recordID)
+              case .failure:
+                continue
+              }
+            }
+          }
+        }
+      }
+
+      let modificationsToUpsert = modifications.compactMap { record -> CKRecord? in
+        guard !unknownRecordIDs.contains(record.recordID)
+        else { return nil }
+        return refreshedRecords[record.recordID] ?? record
+      }
+
       let (fetchedShares, shareRecordIDs): ([CKShare], Set<CKRecord.ID>) =
         await withErrorReporting(.sqliteDataCloudKitFailure) {
           try await userDatabase.write { db in
             var fetchedShares: [CKShare] = []
             var shareRecordIDs: Set<CKRecord.ID> = []
-            for record in modifications {
+            for record in modificationsToUpsert {
               if let share = record as? CKShare {
                 fetchedShares.append(share)
               } else {
@@ -1759,6 +1791,7 @@
         syncEngine.state.add(pendingRecordZoneChanges: newPendingRecordZoneChanges)
       }
       var permissionFailedRecordTypes: [CKRecord.ID: String] = [:]
+      var serverRecordChangedIDsToFetch: OrderedSet<CKRecord.ID> = []
       for (failedRecord, error) in failedRecordSaves {
         func clearServerRecord() async {
           await withErrorReporting(.sqliteDataCloudKitFailure) {
@@ -1774,7 +1807,11 @@
         switch error.code {
         case .serverRecordChanged:
           guard let serverRecord = error.serverRecord else { continue }
-          await upsertFromServerRecord(serverRecord)
+          if hasUnreadableAsset(serverRecord) {
+            serverRecordChangedIDsToFetch.append(failedRecord.recordID)
+          } else {
+            await upsertFromServerRecord(serverRecord)
+          }
           newPendingRecordZoneChanges.append(.saveRecord(failedRecord.recordID))
 
         case .zoneNotFound:
@@ -1890,6 +1927,32 @@
         #endif
         @unknown default:
           continue
+        }
+      }
+
+      if !serverRecordChangedIDsToFetch.isEmpty {
+        await withErrorReporting(.sqliteDataCloudKitFailure) {
+          try await syncEngine.database.records(
+            for: Array(serverRecordChangedIDsToFetch)
+          ) { results in
+            for (recordID, result) in results {
+              switch result {
+              case .success(let serverRecord):
+                await upsertFromServerRecord(serverRecord)
+              case .failure(let error as CKError) where error.code == .unknownItem:
+                await withErrorReporting(.sqliteDataCloudKitFailure) {
+                  try await userDatabase.write { db in
+                    try SyncMetadata
+                      .find(recordID)
+                      .update { $0.setLastKnownServerRecord(nil) }
+                      .execute(db)
+                  }
+                }
+              case .failure:
+                continue
+              }
+            }
+          }
         }
       }
 
@@ -2129,6 +2192,19 @@
             )
           }
 
+          if hasUnreadableAsset(serverRecord, columnNames: Set(columnNames)) {
+            try UnsyncedRecordID.insert {
+              UnsyncedRecordID(recordID: serverRecord.recordID)
+            } onConflict: {
+              ($0.recordName, $0.zoneName, $0.ownerName)
+            } doUpdate: {
+              $0.assets = $1.assets
+              $0.record = $1.record
+            }
+            .execute(db)
+            return
+          }
+
           do {
             try $_currentZoneID.withValue(serverRecord.recordID.zoneID) {
               try #sql(upsert(table, record: serverRecord, columnNames: columnNames)).execute(db)
@@ -2159,6 +2235,25 @@
         }
         try open(table)
       }
+    }
+
+    private func hasUnreadableAsset(
+      _ record: CKRecord,
+      columnNames: Set<String>? = nil
+    ) -> Bool {
+      guard let table = tablesByName[record.recordType]
+      else { return false }
+      func open<T>(_: some SynchronizableTable<T>) -> Bool {
+        T.TableColumns.writableColumns.contains { column in
+          guard
+            columnNames?.contains(column.name) ?? true,
+            record.hasSet(key: column.name),
+            let asset = record[column.name] as? CKAsset
+          else { return false }
+          return asset.fileURL.flatMap(dataManager.wrappedValue.sha256(of:)) == nil
+        }
+      }
+      return open(table)
     }
 
     private func refreshLastKnownServerRecord(_ record: CKRecord) async {
