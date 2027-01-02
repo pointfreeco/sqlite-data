@@ -148,6 +148,14 @@
       // NB: Emulates what CKSyncEngine does when signing in
       syncEngine.private.state.removePendingChanges()
       syncEngine.shared.state.removePendingChanges()
+      await syncEngine.acknowledgeHandedOffPendingRecordZoneChanges(
+        syncEngine.snapshotHandedOffPendingRecordZoneChanges(scope: .private),
+        scope: .private
+      )
+      await syncEngine.acknowledgeHandedOffPendingRecordZoneChanges(
+        syncEngine.snapshotHandedOffPendingRecordZoneChanges(scope: .shared),
+        scope: .shared
+      )
       await syncEngine.handleEvent(
         .accountChange(changeType: .signIn(currentUser: currentUserRecordID)),
         syncEngine: syncEngine.private
