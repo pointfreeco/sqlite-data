@@ -1679,16 +1679,60 @@
         )
       }
 
+      var loadedAssetsByRecordID: [CKRecord.ID: [URL: Data]] = [:]
+      var unreadableAssetRecordIDs: OrderedSet<CKRecord.ID> = []
+      for record in modifications {
+        if let assets = loadAssets(for: record) {
+          loadedAssetsByRecordID[record.recordID] = assets
+        } else {
+          loadedAssetsByRecordID[record.recordID] = nil
+          unreadableAssetRecordIDs.append(record.recordID)
+        }
+      }
+      var refreshedRecords: [CKRecord.ID: CKRecord] = [:]
+      var unknownRecordIDs: Set<CKRecord.ID> = []
+      if !unreadableAssetRecordIDs.isEmpty {
+        await withErrorReporting(.sqliteDataCloudKitFailure) {
+          try await syncEngine.database.records(
+            for: Array(unreadableAssetRecordIDs)
+          ) { results in
+            for (recordID, result) in results {
+              switch result {
+              case .success(let record):
+                refreshedRecords[recordID] = record
+                loadedAssetsByRecordID[recordID] = loadAssets(for: record)
+              case .failure(let error as CKError) where error.code == .unknownItem:
+                unknownRecordIDs.insert(recordID)
+              case .failure:
+                continue
+              }
+            }
+          }
+        }
+      }
+
+      let modificationsToUpsert: [(record: CKRecord, loadedAssets: [URL: Data]?)] =
+        modifications.compactMap { record in
+          guard !unknownRecordIDs.contains(record.recordID)
+          else { return nil }
+          let resolvedRecord = refreshedRecords[record.recordID] ?? record
+          return (resolvedRecord, loadedAssetsByRecordID[record.recordID])
+        }
+
       let (fetchedShares, shareRecordIDs): ([CKShare], Set<CKRecord.ID>) =
         await withErrorReporting(.sqliteDataCloudKitFailure) {
           try await userDatabase.write { db in
             var fetchedShares: [CKShare] = []
             var shareRecordIDs: Set<CKRecord.ID> = []
-            for record in modifications {
+            for (record, loadedAssets) in modificationsToUpsert {
               if let share = record as? CKShare {
                 fetchedShares.append(share)
               } else {
-                upsertFromServerRecord(record, db: db)
+                upsertFromServerRecord(
+                  record,
+                  loadedAssets: loadedAssets,
+                  db: db
+                )
                 if let shareReference = record.share {
                   shareRecordIDs.insert(shareReference.recordID)
                 }
@@ -1759,6 +1803,7 @@
         syncEngine.state.add(pendingRecordZoneChanges: newPendingRecordZoneChanges)
       }
       var permissionFailedRecordTypes: [CKRecord.ID: String] = [:]
+      var serverRecordChangedIDsToFetch: OrderedSet<CKRecord.ID> = []
       for (failedRecord, error) in failedRecordSaves {
         func clearServerRecord() async {
           await withErrorReporting(.sqliteDataCloudKitFailure) {
@@ -1774,7 +1819,11 @@
         switch error.code {
         case .serverRecordChanged:
           guard let serverRecord = error.serverRecord else { continue }
-          await upsertFromServerRecord(serverRecord)
+          if let loadedAssets = loadAssets(for: serverRecord) {
+            await upsertFromServerRecord(serverRecord, loadedAssets: loadedAssets)
+          } else {
+            serverRecordChangedIDsToFetch.append(failedRecord.recordID)
+          }
           newPendingRecordZoneChanges.append(.saveRecord(failedRecord.recordID))
 
         case .zoneNotFound:
@@ -1890,6 +1939,32 @@
         #endif
         @unknown default:
           continue
+        }
+      }
+
+      if !serverRecordChangedIDsToFetch.isEmpty {
+        await withErrorReporting(.sqliteDataCloudKitFailure) {
+          try await syncEngine.database.records(
+            for: Array(serverRecordChangedIDsToFetch)
+          ) { results in
+            for (recordID, result) in results {
+              switch result {
+              case .success(let serverRecord):
+                await upsertFromServerRecord(serverRecord)
+              case .failure(let error as CKError) where error.code == .unknownItem:
+                await withErrorReporting(.sqliteDataCloudKitFailure) {
+                  try await userDatabase.write { db in
+                    try SyncMetadata
+                      .find(recordID)
+                      .update { $0.setLastKnownServerRecord(nil) }
+                      .execute(db)
+                  }
+                }
+              case .failure:
+                continue
+              }
+            }
+          }
         }
       }
 
@@ -2059,9 +2134,27 @@
       _ serverRecord: CKRecord,
       force: Bool = false
     ) async {
+      let loadedAssets = loadAssets(for: serverRecord)
+      await upsertFromServerRecord(
+        serverRecord,
+        force: force,
+        loadedAssets: loadedAssets
+      )
+    }
+
+    private func upsertFromServerRecord(
+      _ serverRecord: CKRecord,
+      force: Bool = false,
+      loadedAssets: [URL: Data]?
+    ) async {
       await withErrorReporting(.sqliteDataCloudKitFailure) {
         try await userDatabase.write { db in
-          upsertFromServerRecord(serverRecord, force: force, db: db)
+          upsertFromServerRecord(
+            serverRecord,
+            force: force,
+            loadedAssets: loadedAssets,
+            db: db
+          )
         }
       }
     }
@@ -2069,6 +2162,7 @@
     private func upsertFromServerRecord(
       _ serverRecord: CKRecord,
       force: Bool = false,
+      loadedAssets: [URL: Data]?,
       db: Database
     ) {
       withErrorReporting(.sqliteDataCloudKitFailure) {
@@ -2115,6 +2209,7 @@
 
         func open<T>(_ table: some SynchronizableTable<T>) throws {
           var columnNames: [String] = T.TableColumns.writableColumns.map(\.name)
+          var didUpdateRecord = false
           if !force,
             let allFields = metadata._lastKnownServerRecordAllFields,
             let row = try T.unscoped.find(#sql("\(bind: metadata.recordPrimaryKey)")).fetchOne(db)
@@ -2127,11 +2222,44 @@
                 ? foreignKeysByTableName[T.tableName]?.first
                 : nil
             )
+            didUpdateRecord = true
+          }
+
+          let resolvedAssets: [URL: Data]? =
+            if let loadedAssets {
+              didUpdateRecord
+                ? resolveAssets(for: serverRecord, table: table, existing: loadedAssets)
+                : loadedAssets
+            } else if didUpdateRecord {
+              resolveAssets(for: serverRecord, table: table, existing: [:])
+            } else {
+              nil
+            }
+
+          guard let resolvedAssets else {
+            try UnsyncedRecordID.insert {
+              UnsyncedRecordID(recordID: serverRecord.recordID)
+            } onConflict: {
+              ($0.recordName, $0.zoneName, $0.ownerName)
+            } doUpdate: {
+              $0.assets = $1.assets
+              $0.record = $1.record
+            }
+            .execute(db)
+            return
           }
 
           do {
             try $_currentZoneID.withValue(serverRecord.recordID.zoneID) {
-              try #sql(upsert(table, record: serverRecord, columnNames: columnNames)).execute(db)
+              try #sql(
+                upsert(
+                  table,
+                  record: serverRecord,
+                  columnNames: columnNames,
+                  loadedAssets: resolvedAssets
+                )
+              )
+              .execute(db)
             }
             try UnsyncedRecordID.find(serverRecord.recordID).delete().execute(db)
             try SyncMetadata
@@ -2159,6 +2287,34 @@
         }
         try open(table)
       }
+    }
+
+    private func loadAssets(for record: CKRecord) -> [URL: Data]? {
+      guard let table = tablesByName[record.recordType]
+      else { return [:] }
+      return resolveAssets(for: record, table: table, existing: [:])
+    }
+
+    private func resolveAssets<T>(
+      for record: CKRecord,
+      table _: some SynchronizableTable<T>,
+      existing: [URL: Data]
+    ) -> [URL: Data]? {
+      var assets = existing
+      for column in T.TableColumns.writableColumns {
+        guard
+          record.hasSet(key: column.name),
+          let asset = record[column.name] as? CKAsset
+        else { continue }
+        guard let fileURL = asset.fileURL
+        else { return nil }
+        if assets[fileURL] == nil {
+          guard let data = try? dataManager.wrappedValue.load(fileURL)
+          else { return nil }
+          assets[fileURL] = data
+        }
+      }
+      return assets
     }
 
     private func refreshLastKnownServerRecord(_ record: CKRecord) async {
@@ -2646,7 +2802,8 @@
   private func upsert<T>(
     _: some SynchronizableTable<T>,
     record: CKRecord,
-    columnNames: some Collection<String>
+    columnNames: some Collection<String>,
+    loadedAssets: [URL: Data] = [:]
   ) -> QueryFragment {
     let setColumnNames = T.TableColumns.writableColumns.map(\.name)
       .filter { record.hasSet(key: $0) }
@@ -2663,6 +2820,9 @@
       setColumnNames
         .map { columnName in
           if let asset = record[columnName] as? CKAsset {
+            if let fileURL = asset.fileURL, let data = loadedAssets[fileURL] {
+              return data.queryFragment
+            }
             @Dependency(\.dataManager) var dataManager
             return (try? asset.fileURL.map { try dataManager.load($0) })?
               .queryFragment ?? "NULL"
