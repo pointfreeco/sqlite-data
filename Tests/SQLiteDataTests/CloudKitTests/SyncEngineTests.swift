@@ -590,6 +590,208 @@
           try #expect(PendingRecordZoneChange.fetchCount(db) == 0)
         }
       }
+
+      // Case G: Stale snapshot acknowledgment must NOT delete a newer unsent pending change
+      // when SQLite reuses the same rowid for a different record.
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test(.bug("https://github.com/pointfreeco/sqlite-data/issues/593"))
+      func staleAcknowledgmentDoesNotDeleteReusedRowIDForDifferentRecord() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+          .appending(path: "sqlite-data-593-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let containerIdentifier = "iCloud.co.pointfree.Testing.593.\(UUID().uuidString)"
+        let container = makeTestContainer(identifier: containerIdentifier)
+        let serialization = try makeMockStateSerialization()
+
+        let db = try makePersistentTestDatabase(directory: tempDir)
+        let engine = try await SyncEngine(
+          container: container,
+          userDatabase: UserDatabase(database: db),
+          tables: RemindersList.self, Reminder.self
+        )
+
+        try await db.write { db in
+          try RemindersList.insert { RemindersList(id: 1, title: "First") }.execute(db)
+        }
+        let firstRowIDs = try await engine.metadatabase.read { db in
+          try PendingRecordZoneChange.select { _ in #sql("rowid", as: Int64.self) }.fetchAll(db)
+        }
+        #expect(firstRowIDs == [1])
+
+        // Simulate a concurrent stateUpdate/send snapshotting handed-off changes outside write.
+        let staleSnapshot = engine.snapshotHandedOffPendingRecordZoneChanges(scope: .private)
+
+        // Another stateUpdate completes first and deletes rowid 1.
+        await engine.handleEvent(
+          .stateUpdate(stateSerialization: serialization),
+          syncEngine: engine.private
+        )
+        try await engine.metadatabase.read { db in
+          try #expect(PendingRecordZoneChange.fetchCount(db) == 0)
+        }
+
+        // A new unsent change is enqueued and SQLite reuses rowid 1.
+        try await db.write { db in
+          try RemindersList.insert { RemindersList(id: 2, title: "Second") }.execute(db)
+        }
+        let reusedRowIDs = try await engine.metadatabase.read { db in
+          try PendingRecordZoneChange.select { _ in #sql("rowid", as: Int64.self) }.fetchAll(db)
+        }
+        #expect(reusedRowIDs == [1])
+
+        // The delayed cleanup from the stale snapshot must NOT delete the reused rowid.
+        await engine.acknowledgeHandedOffPendingRecordZoneChanges(
+          staleSnapshot,
+          scope: .private
+        )
+
+        let remainingChanges = try await engine.metadatabase.read { db in
+          try PendingRecordZoneChange.select(\.pendingRecordZoneChange).fetchAll(db)
+        }
+        #expect(remainingChanges == [.saveRecord(RemindersList.recordID(for: 2))])
+
+        // A subsequent stateUpdate drains the newer change cleanly.
+        await engine.handleEvent(
+          .stateUpdate(stateSerialization: serialization),
+          syncEngine: engine.private
+        )
+        try await engine.metadatabase.read { db in
+          try #expect(PendingRecordZoneChange.fetchCount(db) == 0)
+        }
+      }
+
+      // Case H: Stale snapshot acknowledgment must NOT delete a newer unsent pending change
+      // when SQLite reuses the same rowid for an edit to the exact same record.
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test(.bug("https://github.com/pointfreeco/sqlite-data/issues/593"))
+      func staleAcknowledgmentDoesNotDeleteReusedRowIDForSameRecord() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+          .appending(path: "sqlite-data-593-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let containerIdentifier = "iCloud.co.pointfree.Testing.593.\(UUID().uuidString)"
+        let container = makeTestContainer(identifier: containerIdentifier)
+        let serialization = try makeMockStateSerialization()
+
+        let db = try makePersistentTestDatabase(directory: tempDir)
+        let engine = try await SyncEngine(
+          container: container,
+          userDatabase: UserDatabase(database: db),
+          tables: RemindersList.self, Reminder.self
+        )
+
+        try await db.write { db in
+          try RemindersList.insert { RemindersList(id: 1, title: "First") }.execute(db)
+        }
+        let staleSnapshot = engine.snapshotHandedOffPendingRecordZoneChanges(scope: .private)
+
+        // First stateUpdate drains rowid 1.
+        await engine.handleEvent(
+          .stateUpdate(stateSerialization: serialization),
+          syncEngine: engine.private
+        )
+
+        // User edits the same record, re-inserting .saveRecord(recordID(for: 1)) at rowid 1.
+        try await db.write { db in
+          try RemindersList.find(1).update { $0.title = "First Edited" }.execute(db)
+        }
+        let reusedRowIDs = try await engine.metadatabase.read { db in
+          try PendingRecordZoneChange.select { _ in #sql("rowid", as: Int64.self) }.fetchAll(db)
+        }
+        #expect(reusedRowIDs == [1])
+
+        // Delayed cleanup from staleSnapshot must NOT delete the newer edit's row.
+        await engine.acknowledgeHandedOffPendingRecordZoneChanges(
+          staleSnapshot,
+          scope: .private
+        )
+
+        let remainingChanges = try await engine.metadatabase.read { db in
+          try PendingRecordZoneChange.select(\.pendingRecordZoneChange).fetchAll(db)
+        }
+        #expect(remainingChanges == [.saveRecord(RemindersList.recordID(for: 1))])
+      }
+
+      // Case I: Stale .private snapshot acknowledgment must NOT delete a newer .shared pending
+      // change that reused the same rowid.
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test(.bug("https://github.com/pointfreeco/sqlite-data/issues/593"))
+      func stalePrivateAcknowledgmentDoesNotDeleteReusedRowIDForSharedRecord() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+          .appending(path: "sqlite-data-593-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let containerIdentifier = "iCloud.co.pointfree.Testing.593.\(UUID().uuidString)"
+        let container = makeTestContainer(identifier: containerIdentifier)
+        let serialization = try makeMockStateSerialization()
+
+        let db = try makePersistentTestDatabase(directory: tempDir)
+        let engine = try await SyncEngine(
+          container: container,
+          userDatabase: UserDatabase(database: db),
+          tables: RemindersList.self, Reminder.self
+        )
+
+        let externalZoneID = CKRecordZone.ID(
+          zoneName: "external.zone",
+          ownerName: "external.owner"
+        )
+        let externalZone = CKRecordZone(zoneID: externalZoneID)
+        let sharedListRecord = CKRecord(
+          recordType: RemindersList.tableName,
+          recordID: RemindersList.recordID(for: 1, zoneID: externalZoneID)
+        )
+        sharedListRecord.setValue(1, forKey: "id", at: 0)
+        sharedListRecord.setValue("Shared List", forKey: "title", at: 0)
+        let share = CKShare(
+          rootRecord: sharedListRecord,
+          shareID: CKRecord.ID(
+            recordName: "share-\(sharedListRecord.recordID.recordName)",
+            zoneID: externalZoneID
+          )
+        )
+        try await engine.modifyRecordZones(scope: .shared, saving: [externalZone]).notify()
+        try await engine.modifyRecords(scope: .shared, saving: [sharedListRecord, share]).notify()
+
+        // Insert a private record at rowid 1 and snapshot before draining it.
+        try await db.write { db in
+          try RemindersList.insert { RemindersList(id: 2, title: "Private List") }.execute(db)
+        }
+        let stalePrivateSnapshot = engine.snapshotHandedOffPendingRecordZoneChanges(
+          scope: .private
+        )
+        await engine.handleEvent(
+          .stateUpdate(stateSerialization: serialization),
+          syncEngine: engine.private
+        )
+
+        // Insert a shared record; SQLite reuses rowid 1.
+        try await db.write { db in
+          try Reminder.insert {
+            Reminder(id: 1, title: "Shared Task", remindersListID: 1)
+          }
+          .execute(db)
+        }
+        let reusedRowIDs = try await engine.metadatabase.read { db in
+          try PendingRecordZoneChange.select { _ in #sql("rowid", as: Int64.self) }.fetchAll(db)
+        }
+        #expect(reusedRowIDs == [1])
+
+        // Delayed .private cleanup must NOT delete the .shared row at rowid 1.
+        await engine.acknowledgeHandedOffPendingRecordZoneChanges(
+          stalePrivateSnapshot,
+          scope: .private
+        )
+
+        let remainingScopes = try await engine.metadatabase.read { db in
+          try PendingRecordZoneChange.select(\.databaseScope).fetchAll(db)
+        }
+        #expect(remainingScopes == [.shared])
+      }
     }
 
     @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)

@@ -100,8 +100,8 @@
       pendingChanges: [CKSyncEngine.PendingRecordZoneChange],
       recordProvider: @Sendable (CKRecord.ID) async -> CKRecord?
     ) async -> CKSyncEngine.RecordZoneChangeBatch? {
-      let acknowledgedRowIDs = parentSyncEngine
-        .snapshotHandedOffPendingRecordZoneChangeRowIDs(scope: scope)
+      let acknowledgedChanges = parentSyncEngine
+        .snapshotHandedOffPendingRecordZoneChanges(scope: scope)
       var recordsToSave: [CKRecord] = []
       var recordIDsSkipped: [CKRecord.ID] = []
       var recordIDsToDelete: [CKRecord.ID] = []
@@ -123,7 +123,7 @@
 
       state.remove(pendingRecordZoneChanges: recordsToSave.map { .saveRecord($0.recordID) })
       await parentSyncEngine.acknowledgeHandedOffPendingRecordZoneChanges(
-        rowIDs: acknowledgedRowIDs,
+        acknowledgedChanges,
         scope: scope
       )
 
@@ -301,8 +301,8 @@
           }
         }()
       )
-      let acknowledgedRowIDs = syncEngine.parentSyncEngine
-        .snapshotHandedOffPendingRecordZoneChangeRowIDs(scope: scope)
+      let acknowledgedChanges = syncEngine.parentSyncEngine
+        .snapshotHandedOffPendingRecordZoneChanges(scope: scope)
       if let forceAtomicByZone {
         batch?.atomicByZone = forceAtomicByZone
       }
@@ -310,7 +310,7 @@
       else {
         syncEngine.state.withState { $0.hasPendingUntrackedChanges = false }
         await syncEngine.parentSyncEngine.acknowledgeHandedOffPendingRecordZoneChanges(
-          rowIDs: acknowledgedRowIDs,
+          acknowledgedChanges,
           scope: scope
         )
         return SendRecordsCallback {}
@@ -365,7 +365,7 @@
       )
 
       return SendRecordsCallback {
-        [savedRecords, failedRecordSaves, deletedRecordIDs, failedRecordDeletes, acknowledgedRowIDs]
+        [savedRecords, failedRecordSaves, deletedRecordIDs, failedRecordDeletes, acknowledgedChanges]
         in
         await syncEngine.parentSyncEngine
           .handleEvent(
@@ -378,7 +378,7 @@
             syncEngine: syncEngine
           )
         await syncEngine.parentSyncEngine.acknowledgeHandedOffPendingRecordZoneChanges(
-          rowIDs: acknowledgedRowIDs,
+          acknowledgedChanges,
           scope: scope
         )
       }

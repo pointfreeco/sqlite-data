@@ -149,11 +149,11 @@
       syncEngine.private.state.removePendingChanges()
       syncEngine.shared.state.removePendingChanges()
       await syncEngine.acknowledgeHandedOffPendingRecordZoneChanges(
-        rowIDs: syncEngine.snapshotHandedOffPendingRecordZoneChangeRowIDs(scope: .private),
+        syncEngine.snapshotHandedOffPendingRecordZoneChanges(scope: .private),
         scope: .private
       )
       await syncEngine.acknowledgeHandedOffPendingRecordZoneChanges(
-        rowIDs: syncEngine.snapshotHandedOffPendingRecordZoneChangeRowIDs(scope: .shared),
+        syncEngine.snapshotHandedOffPendingRecordZoneChanges(scope: .shared),
         scope: .shared
       )
       await syncEngine.handleEvent(

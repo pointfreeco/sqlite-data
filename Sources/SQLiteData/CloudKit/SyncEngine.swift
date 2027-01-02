@@ -46,8 +46,8 @@
     private let pendingRecordZoneChangesObserver =
       LockIsolated<PendingRecordZoneChangesObserver?>(nil)
     private let hasUncommittedPendingRecordZoneChanges = LockIsolated(false)
-    private let handedOffPendingRecordZoneChangeRowIDs =
-      LockIsolated<[CKDatabase.Scope: Set<Int64>]>([:])
+    private let handedOffPendingRecordZoneChanges =
+      LockIsolated(HandedOffPendingRecordZoneChangesState())
     private let activityCounts = LockIsolated(ActivityCounts())
     private let startTask = LockIsolated<Task<Void, Never>?>(nil)
     private let quotaExceeded = LockIsolated([CKDatabase.Scope.private: false, .shared: false])
@@ -452,7 +452,7 @@
           $0 = SyncEngines()
         }
       }
-      handedOffPendingRecordZoneChangeRowIDs.withValue { $0.removeAll() }
+      handedOffPendingRecordZoneChanges.withValue { $0.removeAll() }
     }
 
     /// Determines if the sync engine is currently running or not.
@@ -686,12 +686,8 @@
       guard !rows.isEmpty
       else { return }
 
-      let alreadyHandedOffRowIDs: Set<Int64> = handedOffPendingRecordZoneChangeRowIDs.withValue {
-        if let scope {
-          return $0[scope] ?? []
-        } else {
-          return $0.values.reduce(into: Set<Int64>()) { $0.formUnion($1) }
-        }
+      let alreadyHandedOffRowIDs = handedOffPendingRecordZoneChanges.withValue {
+        $0.handedOffRowIDs(scope: scope)
       }
 
       var changesByScope:
@@ -715,37 +711,108 @@
       syncEngines.withValue { syncEngines in
         if let privateEngine = syncEngines.private, !privateRows.isEmpty {
           privateEngine.state.add(pendingRecordZoneChanges: privateRows.map(\.change))
-          handedOffPendingRecordZoneChangeRowIDs.withValue {
-            $0[.private, default: []].formUnion(privateRows.map(\.rowID))
+          handedOffPendingRecordZoneChanges.withValue {
+            $0.record(rowIDs: privateRows.map(\.rowID), scope: .private)
           }
         }
         if let sharedEngine = syncEngines.shared, !sharedRows.isEmpty {
           sharedEngine.state.add(pendingRecordZoneChanges: sharedRows.map(\.change))
-          handedOffPendingRecordZoneChangeRowIDs.withValue {
-            $0[.shared, default: []].formUnion(sharedRows.map(\.rowID))
+          handedOffPendingRecordZoneChanges.withValue {
+            $0.record(rowIDs: sharedRows.map(\.rowID), scope: .shared)
           }
         }
       }
     }
 
-    package func snapshotHandedOffPendingRecordZoneChangeRowIDs(
+    package struct HandedOffPendingRecordZoneChanges: Sendable {
+      fileprivate let generationsByRowID: [Int64: UInt64]
+
+      package var isEmpty: Bool {
+        generationsByRowID.isEmpty
+      }
+    }
+
+    private struct HandedOffPendingRecordZoneChangesState: Sendable {
+      var nextGeneration: UInt64 = 0
+      var generationsByScope: [CKDatabase.Scope: [Int64: UInt64]] = [:]
+
+      func handedOffRowIDs(scope: CKDatabase.Scope?) -> Set<Int64> {
+        if let scope {
+          return generationsByScope[scope].map { Set($0.keys) } ?? []
+        } else {
+          return generationsByScope.values.reduce(into: Set<Int64>()) {
+            $0.formUnion($1.keys)
+          }
+        }
+      }
+
+      mutating func record(rowIDs: [Int64], scope: CKDatabase.Scope) {
+        for rowID in rowIDs {
+          nextGeneration &+= 1
+          generationsByScope[scope, default: [:]][rowID] = nextGeneration
+        }
+      }
+
+      func snapshot(scope: CKDatabase.Scope) -> HandedOffPendingRecordZoneChanges {
+        HandedOffPendingRecordZoneChanges(
+          generationsByRowID: generationsByScope[scope] ?? [:]
+        )
+      }
+
+      func matchingRowIDs(
+        for snapshot: HandedOffPendingRecordZoneChanges,
+        scope: CKDatabase.Scope
+      ) -> [Int64] {
+        guard let current = generationsByScope[scope], !current.isEmpty
+        else { return [] }
+        return snapshot.generationsByRowID.compactMap { rowID, generation in
+          current[rowID] == generation ? rowID : nil
+        }
+        .sorted()
+      }
+
+      mutating func remove(
+        rowIDs: [Int64],
+        matching snapshot: HandedOffPendingRecordZoneChanges,
+        scope: CKDatabase.Scope
+      ) {
+        guard var current = generationsByScope[scope]
+        else { return }
+        for rowID in rowIDs {
+          if current[rowID] == snapshot.generationsByRowID[rowID] {
+            current.removeValue(forKey: rowID)
+          }
+        }
+        if current.isEmpty {
+          generationsByScope.removeValue(forKey: scope)
+        } else {
+          generationsByScope[scope] = current
+        }
+      }
+
+      mutating func removeAll() {
+        generationsByScope.removeAll()
+      }
+    }
+
+    package func snapshotHandedOffPendingRecordZoneChanges(
       scope: CKDatabase.Scope
-    ) -> Set<Int64> {
-      handedOffPendingRecordZoneChangeRowIDs.withValue {
-        $0[scope] ?? []
+    ) -> HandedOffPendingRecordZoneChanges {
+      handedOffPendingRecordZoneChanges.withValue {
+        $0.snapshot(scope: scope)
       }
     }
 
     package func acknowledgeHandedOffPendingRecordZoneChanges(
-      rowIDs: Set<Int64>,
+      _ changes: HandedOffPendingRecordZoneChanges,
       scope: CKDatabase.Scope
     ) async {
-      guard !rowIDs.isEmpty
+      guard !changes.isEmpty
       else { return }
       await withErrorReporting(.sqliteDataCloudKitFailure) {
         try await userDatabase.write { db in
           try self.deleteAcknowledgedPendingRecordZoneChanges(
-            rowIDs: rowIDs,
+            changes,
             scope: scope,
             db: db
           )
@@ -754,23 +821,30 @@
     }
 
     private func deleteAcknowledgedPendingRecordZoneChanges(
-      rowIDs: Set<Int64>,
+      _ changes: HandedOffPendingRecordZoneChanges,
       scope: CKDatabase.Scope,
       db: Database
     ) throws {
-      guard !rowIDs.isEmpty
+      guard !changes.isEmpty
       else { return }
-      let sortedRowIDs = rowIDs.sorted()
-      for startIndex in stride(from: 0, to: sortedRowIDs.count, by: 500) {
-        let endIndex = min(startIndex + 500, sortedRowIDs.count)
-        let chunk = Array(sortedRowIDs[startIndex..<endIndex])
+      let matchingRowIDs = handedOffPendingRecordZoneChanges.withValue {
+        $0.matchingRowIDs(for: changes, scope: scope)
+      }
+      guard !matchingRowIDs.isEmpty
+      else { return }
+      for startIndex in stride(from: 0, to: matchingRowIDs.count, by: 500) {
+        let endIndex = min(startIndex + 500, matchingRowIDs.count)
+        let chunk = Array(matchingRowIDs[startIndex..<endIndex])
         try PendingRecordZoneChange
-          .where { _ in #sql("rowid", as: Int64.self).in(chunk) }
+          .where {
+            #sql("rowid", as: Int64.self).in(chunk)
+              && ($0.databaseScope.is(#bind(scope)) || $0.databaseScope.is(nil))
+          }
           .delete()
           .execute(db)
       }
-      handedOffPendingRecordZoneChangeRowIDs.withValue {
-        $0[scope]?.subtract(rowIDs)
+      handedOffPendingRecordZoneChanges.withValue {
+        $0.remove(rowIDs: matchingRowIDs, matching: changes, scope: scope)
       }
     }
 
@@ -929,7 +1003,7 @@
       }
       try metadatabase.erase()
       try migrate(metadatabase: metadatabase)
-      handedOffPendingRecordZoneChangeRowIDs.withValue { $0.removeAll() }
+      handedOffPendingRecordZoneChanges.withValue { $0.removeAll() }
     }
 
     /// Deletes synchronized data locally on device and restarts the sync engine.
@@ -1517,7 +1591,7 @@
       syncEngine: any SyncEngineProtocol
     ) async {
       let scope = syncEngine.database.databaseScope
-      let acknowledgedRowIDs = snapshotHandedOffPendingRecordZoneChangeRowIDs(scope: scope)
+      let acknowledgedChanges = snapshotHandedOffPendingRecordZoneChanges(scope: scope)
       await withErrorReporting(.sqliteDataCloudKitFailure) {
         try await userDatabase.write { db in
           try StateSerialization.upsert {
@@ -1528,7 +1602,7 @@
           }
           .execute(db)
           try self.deleteAcknowledgedPendingRecordZoneChanges(
-            rowIDs: acknowledgedRowIDs,
+            acknowledgedChanges,
             scope: scope,
             db: db
           )
