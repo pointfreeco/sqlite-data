@@ -982,6 +982,209 @@
       }
 
       @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test(.bug("https://github.com/pointfreeco/sqlite-data/issues/584"))
+      func unrecoverableMissingAssetOnLocallyModifiedNotNullBlobDoesNotFail() async throws {
+        let (customDB, customContainer, customSyncEngine) = try await makeCustomAssetSyncEngine(
+          schema: """
+            CREATE TABLE "notNullAssetItems" (
+              "id" INT PRIMARY KEY NOT NULL,
+              "title" TEXT NOT NULL DEFAULT '',
+              "coverImage" BLOB NOT NULL
+            ) STRICT
+            """,
+          tables: NotNullAssetItem.self
+        )
+
+        try await customDB.userWrite { db in
+          try NotNullAssetItem.insert {
+            NotNullAssetItem(id: 1, title: "v1", coverImage: Data("image".utf8))
+          }
+          .execute(db)
+        }
+        try await customSyncEngine.processPendingRecordZoneChanges(scope: .private)
+
+        // Another device updates `title` (leaving `coverImage` untouched).
+        let serverRecord = try customContainer.privateCloudDatabase.record(
+          for: NotNullAssetItem.recordID(for: 1)
+        )
+        serverRecord.setValue("server-v2", forKey: "title", at: 60)
+        _ = try customSyncEngine.modifyRecords(scope: .private, saving: [serverRecord])
+
+        // This device modifies `coverImage` locally so `serverRecord.update` removes `coverImage`
+        // from the `ON CONFLICT DO UPDATE` column list.
+        try await withDependencies { $0.currentTime.now += 30 } operation: {
+          try await customDB.userWrite { db in
+            try NotNullAssetItem.find(1)
+              .update { $0.coverImage = #bind(Data("local-edit".utf8)) }
+              .execute(db)
+          }
+        }
+
+        // Evict the incoming record's asset file and make the account temporarily unavailable so
+        // the refetch fails.
+        if let assetURL = (serverRecord["coverImage"] as? CKAsset)?.fileURL {
+          inMemoryDataManager.storage.withValue { $0[assetURL] = nil }
+        }
+        customContainer._accountStatus.withValue { $0 = .temporarilyUnavailable }
+
+        await withKnownIssue {
+          await customSyncEngine.handleFetchedRecordZoneChanges(
+            modifications: [serverRecord],
+            syncEngine: customSyncEngine.private
+          )
+        } matching: { issue in
+          issue.description.contains("CKErrorDomain")
+        }
+
+        let unsyncedCountBeforeRecovery = try await customSyncEngine.metadatabase.read { db in
+          try UnsyncedRecordID.fetchCount(db)
+        }
+        #expect(unsyncedCountBeforeRecovery == 1)
+
+        // Once CloudKit is reachable again, the deferred record refetches and applies `title`
+        // while preserving the locally modified `coverImage`.
+        customContainer._accountStatus.withValue { $0 = .available }
+        await customSyncEngine.handleFetchedRecordZoneChanges(
+          modifications: [],
+          syncEngine: customSyncEngine.private
+        )
+
+        let local = try await customDB.read { db in
+          try NotNullAssetItem.find(1).fetchOne(db)
+        }
+        #expect(local?.title == "server-v2")
+        #expect(local?.coverImage == Data("local-edit".utf8))
+        let unsyncedCountAfterRecovery = try await customSyncEngine.metadatabase.read { db in
+          try UnsyncedRecordID.fetchCount(db)
+        }
+        #expect(unsyncedCountAfterRecovery == 0)
+      }
+
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test(.bug("https://github.com/pointfreeco/sqlite-data/issues/584"))
+      func unrecoverableMissingOneOfTwoBlobsRecoversCleanly() async throws {
+        let (customDB, customContainer, customSyncEngine) = try await makeCustomAssetSyncEngine(
+          schema: """
+            CREATE TABLE "twoBlobAssetItems" (
+              "id" INT PRIMARY KEY NOT NULL,
+              "coverImage" BLOB NOT NULL,
+              "thumbnail" BLOB
+            ) STRICT
+            """,
+          tables: TwoBlobAssetItem.self
+        )
+
+        try await customDB.userWrite { db in
+          try TwoBlobAssetItem.insert {
+            TwoBlobAssetItem(
+              id: 1,
+              coverImage: Data("cover-v1".utf8),
+              thumbnail: Data("thumb-v1".utf8)
+            )
+          }
+          .execute(db)
+        }
+        try await customSyncEngine.processPendingRecordZoneChanges(scope: .private)
+
+        // Another device updates `thumbnail` while `coverImage` is unchanged.
+        let thumbURL = URL(fileURLWithPath: UUID().uuidString)
+        try inMemoryDataManager.save(Data("thumb-server".utf8), to: thumbURL)
+        let serverRecord = try customContainer.privateCloudDatabase.record(
+          for: TwoBlobAssetItem.recordID(for: 1)
+        )
+        serverRecord.setAsset(CKAsset(fileURL: thumbURL), forKey: "thumbnail", at: 60)
+        _ = try customSyncEngine.modifyRecords(scope: .private, saving: [serverRecord])
+
+        // This device edits `coverImage` locally.
+        try await withDependencies { $0.currentTime.now += 30 } operation: {
+          try await customDB.userWrite { db in
+            try TwoBlobAssetItem.find(1)
+              .update { $0.coverImage = #bind(Data("cover-local".utf8)) }
+              .execute(db)
+          }
+        }
+
+        // Evict only `coverImage`'s file on the incoming record while `thumbnail` stays readable.
+        if let coverURL = (serverRecord["coverImage"] as? CKAsset)?.fileURL {
+          inMemoryDataManager.storage.withValue { $0[coverURL] = nil }
+        }
+        customContainer._accountStatus.withValue { $0 = .temporarilyUnavailable }
+
+        await withKnownIssue {
+          await customSyncEngine.handleFetchedRecordZoneChanges(
+            modifications: [serverRecord],
+            syncEngine: customSyncEngine.private
+          )
+        } matching: { issue in
+          issue.description.contains("CKErrorDomain")
+        }
+
+        let unsyncedCountBeforeRecovery = try await customSyncEngine.metadatabase.read { db in
+          try UnsyncedRecordID.fetchCount(db)
+        }
+        #expect(unsyncedCountBeforeRecovery == 1)
+
+        customContainer._accountStatus.withValue { $0 = .available }
+        await customSyncEngine.handleFetchedRecordZoneChanges(
+          modifications: [],
+          syncEngine: customSyncEngine.private
+        )
+
+        let local = try await customDB.read { db in
+          try TwoBlobAssetItem.find(1).fetchOne(db)
+        }
+        #expect(local?.coverImage == Data("cover-local".utf8))
+        #expect(local?.thumbnail == Data("thumb-server".utf8))
+        let unsyncedCountAfterRecovery = try await customSyncEngine.metadatabase.read { db in
+          try UnsyncedRecordID.fetchCount(db)
+        }
+        #expect(unsyncedCountAfterRecovery == 0)
+      }
+
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test(.bug("https://github.com/pointfreeco/sqlite-data/issues/584"))
+      func receiveAssetReadsAssetOnceWithoutHashing() async throws {
+        let countingDataManager = CountingDataManager(base: inMemoryDataManager)
+        try await withDependencies {
+          $0.dataManager = countingDataManager
+        } operation: {
+          let (customDB, _, customSyncEngine) = try await makeCustomAssetSyncEngine(
+            schema: """
+              CREATE TABLE "notNullAssetItems" (
+                "id" INT PRIMARY KEY NOT NULL,
+                "title" TEXT NOT NULL DEFAULT '',
+                "coverImage" BLOB NOT NULL
+              ) STRICT
+              """,
+            tables: NotNullAssetItem.self
+          )
+
+          let fileURL = URL(fileURLWithPath: UUID().uuidString)
+          try countingDataManager.save(Data("image".utf8), to: fileURL)
+          let record = CKRecord(
+            recordType: NotNullAssetItem.tableName,
+            recordID: NotNullAssetItem.recordID(for: 1)
+          )
+          record.setValue(1, forKey: "id", at: now)
+          record.setValue("Personal", forKey: "title", at: now)
+          record.setAsset(CKAsset(fileURL: fileURL), forKey: "coverImage", at: now)
+
+          countingDataManager.resetCounts()
+          await customSyncEngine.handleFetchedRecordZoneChanges(
+            modifications: [record],
+            syncEngine: customSyncEngine.private
+          )
+
+          let local = try await customDB.read { db in
+            try NotNullAssetItem.find(1).fetchOne(db)
+          }
+          #expect(local?.coverImage == Data("image".utf8))
+          #expect(countingDataManager.sha256Count.value == 0)
+          #expect(countingDataManager.loadCount.value == 1)
+        }
+      }
+
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
       private func cloudKitCoverImage(remindersListID: Int) throws -> Data? {
         let record = try container.privateCloudDatabase.record(
           for: RemindersListAsset.recordID(for: remindersListID)
@@ -1004,5 +1207,49 @@
   private struct DefaultEmptyAssetItem: Equatable, Identifiable {
     let id: Int
     var coverImage: Data
+  }
+
+  @Table
+  private struct NotNullAssetItem: Equatable, Identifiable {
+    let id: Int
+    var title = ""
+    var coverImage: Data
+  }
+
+  @Table
+  private struct TwoBlobAssetItem: Equatable, Identifiable {
+    let id: Int
+    var coverImage: Data
+    var thumbnail: Data?
+  }
+
+  @available(iOS 16, macOS 13, tvOS 16, watchOS 9, *)
+  private struct CountingDataManager: DataManager {
+    let base: InMemoryDataManager
+    let loadCount = LockIsolated(0)
+    let sha256Count = LockIsolated(0)
+
+    func load(_ url: URL) throws -> Data {
+      loadCount.withValue { $0 += 1 }
+      return try base.load(url)
+    }
+
+    func save(_ data: Data, to url: URL) throws {
+      try base.save(data, to: url)
+    }
+
+    func sha256(of fileURL: URL) -> Data? {
+      sha256Count.withValue { $0 += 1 }
+      return base.sha256(of: fileURL)
+    }
+
+    var temporaryDirectory: URL {
+      base.temporaryDirectory
+    }
+
+    func resetCounts() {
+      loadCount.setValue(0)
+      sha256Count.setValue(0)
+    }
   }
 #endif
