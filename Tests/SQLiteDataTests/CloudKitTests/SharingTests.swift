@@ -3518,6 +3518,465 @@
           """
         }
       }
+
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test func acceptShareAfterLeaving() async throws {
+        let externalZone = CKRecordZone(
+          zoneID: CKRecordZone.ID(
+            zoneName: "external.zone",
+            ownerName: "external.owner"
+          )
+        )
+        try await syncEngine.modifyRecordZones(scope: .shared, saving: [externalZone]).notify()
+
+        let remindersListRecord = CKRecord(
+          recordType: RemindersList.tableName,
+          recordID: RemindersList.recordID(for: 1, zoneID: externalZone.zoneID)
+        )
+        remindersListRecord.setValue(1, forKey: "id", at: now)
+        remindersListRecord.setValue("Personal", forKey: "title", at: now)
+        let share = CKShare(
+          rootRecord: remindersListRecord,
+          shareID: CKRecord.ID(
+            recordName: "share-\(remindersListRecord.recordID.recordName)",
+            zoneID: remindersListRecord.recordID.zoneID
+          )
+        )
+        let reminder1Record = CKRecord(
+          recordType: Reminder.tableName,
+          recordID: Reminder.recordID(for: 1, zoneID: externalZone.zoneID)
+        )
+        reminder1Record.parent = CKRecord.Reference(
+          recordID: remindersListRecord.recordID,
+          action: .none
+        )
+        reminder1Record.setValue(1, forKey: "id", at: now)
+        reminder1Record.setValue(false, forKey: "isCompleted", at: now)
+        reminder1Record.setValue("Get milk", forKey: "title", at: now)
+        reminder1Record.setValue(1, forKey: "remindersListID", at: now)
+        let reminder2Record = CKRecord(
+          recordType: Reminder.tableName,
+          recordID: Reminder.recordID(for: 2, zoneID: externalZone.zoneID)
+        )
+        reminder2Record.parent = CKRecord.Reference(
+          recordID: remindersListRecord.recordID,
+          action: .none
+        )
+        reminder2Record.setValue(2, forKey: "id", at: now)
+        reminder2Record.setValue(false, forKey: "isCompleted", at: now)
+        reminder2Record.setValue("Take a walk", forKey: "title", at: now)
+        reminder2Record.setValue(1, forKey: "remindersListID", at: now)
+
+        _ = try syncEngine.modifyRecords(
+          scope: .shared,
+          saving: [share, remindersListRecord, reminder1Record, reminder2Record]
+        )
+
+        let freshShare = try syncEngine.shared.database.record(for: share.recordID) as! CKShare
+        let freshRemindersListRecord = try syncEngine.shared.database.record(
+          for: remindersListRecord.recordID
+        )
+        try await syncEngine.acceptShare(
+          metadata: ShareMetadata(
+            containerIdentifier: container.containerIdentifier!,
+            hierarchicalRootRecordID: freshRemindersListRecord.recordID,
+            rootRecord: freshRemindersListRecord,
+            share: freshShare
+          )
+        )
+
+        try await userDatabase.read { db in
+          try #expect(
+            RemindersList.all.fetchAll(db) == [RemindersList(id: 1, title: "Personal")]
+          )
+          try #expect(
+            Reminder.order(by: \.id).fetchAll(db) == [
+              Reminder(id: 1, title: "Get milk", remindersListID: 1),
+              Reminder(id: 2, title: "Take a walk", remindersListID: 1),
+            ]
+          )
+        }
+        let changeTagBeforeLeaving = syncEngine.shared.state.withState(\.changeTag)
+        #expect(changeTagBeforeLeaving > 0)
+
+        // Simulate participant leaving the share: local records and metadata are removed,
+        // owner's shared records remain unchanged on the server, and the shared sync engine
+        // retains its zone change token.
+        await syncEngine.handleEvent(
+          .fetchedDatabaseChanges(
+            modifications: [],
+            deletions: [(externalZone.zoneID, .deleted)]
+          ),
+          syncEngine: syncEngine.shared
+        )
+        try await userDatabase.read { db in
+          try #expect(RemindersList.all.fetchAll(db).isEmpty)
+          try #expect(Reminder.all.fetchAll(db).isEmpty)
+        }
+        try await syncEngine.metadatabase.read { db in
+          try #expect(SyncMetadata.all.fetchAll(db).isEmpty)
+        }
+        #expect(syncEngine.shared.state.withState(\.changeTag) == changeTagBeforeLeaving)
+
+        // Re-accept the exact same share without modifying the child records on the server.
+        let rejoinShare = try syncEngine.shared.database.record(for: share.recordID) as! CKShare
+        let rejoinRootRecord = try syncEngine.shared.database.record(
+          for: remindersListRecord.recordID
+        )
+        try await syncEngine.acceptShare(
+          metadata: ShareMetadata(
+            containerIdentifier: container.containerIdentifier!,
+            hierarchicalRootRecordID: rejoinRootRecord.recordID,
+            rootRecord: rejoinRootRecord,
+            share: rejoinShare
+          )
+        )
+
+        try await userDatabase.read { db in
+          try #expect(
+            RemindersList.all.fetchAll(db) == [RemindersList(id: 1, title: "Personal")]
+          )
+          try #expect(
+            Reminder.order(by: \.id).fetchAll(db) == [
+              Reminder(id: 1, title: "Get milk", remindersListID: 1),
+              Reminder(id: 2, title: "Take a walk", remindersListID: 1),
+            ]
+          )
+        }
+        let cachedShare = try await syncEngine.metadatabase.read { db in
+          try SyncMetadata.find(remindersListRecord.recordID).fetchOne(db)?.share
+        }
+        #expect(cachedShare?.recordID == share.recordID)
+      }
+
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test func acceptSecondShareAfterLeavingPreservesExistingShareEdits() async throws {
+        let externalZone = CKRecordZone(
+          zoneID: CKRecordZone.ID(
+            zoneName: "external.zone",
+            ownerName: "external.owner"
+          )
+        )
+        try await syncEngine.modifyRecordZones(scope: .shared, saving: [externalZone]).notify()
+
+        func makeSharedList(
+          listID: Int,
+          listTitle: String,
+          reminderID: Int,
+          reminderTitle: String
+        ) -> (list: CKRecord, share: CKShare, reminder: CKRecord) {
+          let listRecord = CKRecord(
+            recordType: RemindersList.tableName,
+            recordID: RemindersList.recordID(for: listID, zoneID: externalZone.zoneID)
+          )
+          listRecord.setValue(listID, forKey: "id", at: now)
+          listRecord.setValue(listTitle, forKey: "title", at: now)
+          let share = CKShare(
+            rootRecord: listRecord,
+            shareID: CKRecord.ID(
+              recordName: "share-\(listRecord.recordID.recordName)",
+              zoneID: listRecord.recordID.zoneID
+            )
+          )
+          let reminderRecord = CKRecord(
+            recordType: Reminder.tableName,
+            recordID: Reminder.recordID(for: reminderID, zoneID: externalZone.zoneID)
+          )
+          reminderRecord.parent = CKRecord.Reference(
+            recordID: listRecord.recordID,
+            action: .none
+          )
+          reminderRecord.setValue(reminderID, forKey: "id", at: now)
+          reminderRecord.setValue(false, forKey: "isCompleted", at: now)
+          reminderRecord.setValue(reminderTitle, forKey: "title", at: now)
+          reminderRecord.setValue(listID, forKey: "remindersListID", at: now)
+          return (listRecord, share, reminderRecord)
+        }
+
+        let shareA = makeSharedList(
+          listID: 1,
+          listTitle: "Personal",
+          reminderID: 1,
+          reminderTitle: "Get milk"
+        )
+        let shareB = makeSharedList(
+          listID: 2,
+          listTitle: "Work",
+          reminderID: 2,
+          reminderTitle: "Send email"
+        )
+
+        _ = try syncEngine.modifyRecords(
+          scope: .shared,
+          saving: [
+            shareA.share, shareA.list, shareA.reminder,
+            shareB.share, shareB.list, shareB.reminder,
+          ]
+        )
+
+        let freshShareA = try syncEngine.shared.database.record(for: shareA.share.recordID) as! CKShare
+        let freshListA = try syncEngine.shared.database.record(for: shareA.list.recordID)
+        try await syncEngine.acceptShare(
+          metadata: ShareMetadata(
+            containerIdentifier: container.containerIdentifier!,
+            hierarchicalRootRecordID: freshListA.recordID,
+            rootRecord: freshListA,
+            share: freshShareA
+          )
+        )
+        let freshShareB = try syncEngine.shared.database.record(for: shareB.share.recordID) as! CKShare
+        let freshListB = try syncEngine.shared.database.record(for: shareB.list.recordID)
+        try await syncEngine.acceptShare(
+          metadata: ShareMetadata(
+            containerIdentifier: container.containerIdentifier!,
+            hierarchicalRootRecordID: freshListB.recordID,
+            rootRecord: freshListB,
+            share: freshShareB
+          )
+        )
+
+        // Make an unsynced local edit to Share A's child reminder.
+        try await withDependencies {
+          $0.currentTime.now += 10
+        } operation: {
+          try await userDatabase.userWrite { db in
+            try Reminder.find(1).update { $0.title = "Oat milk" }.execute(db)
+          }
+        }
+
+        // Leave Share B locally without deleting Share B on the server.
+        try await userDatabase.write { db in
+          try RemindersList.find(2).delete().execute(db)
+        }
+        try await userDatabase.read { db in
+          try #expect(
+            RemindersList.order(by: \.id).fetchAll(db) == [
+              RemindersList(id: 1, title: "Personal")
+            ]
+          )
+          try #expect(
+            Reminder.order(by: \.id).fetchAll(db) == [
+              Reminder(id: 1, title: "Oat milk", remindersListID: 1)
+            ]
+          )
+        }
+
+        // Re-accept Share B.
+        let rejoinShareB = try syncEngine.shared.database.record(for: shareB.share.recordID) as! CKShare
+        let rejoinListB = try syncEngine.shared.database.record(for: shareB.list.recordID)
+        try await syncEngine.acceptShare(
+          metadata: ShareMetadata(
+            containerIdentifier: container.containerIdentifier!,
+            hierarchicalRootRecordID: rejoinListB.recordID,
+            rootRecord: rejoinListB,
+            share: rejoinShareB
+          )
+        )
+
+        try await userDatabase.read { db in
+          try #expect(
+            RemindersList.order(by: \.id).fetchAll(db) == [
+              RemindersList(id: 1, title: "Personal"),
+              RemindersList(id: 2, title: "Work"),
+            ]
+          )
+          try #expect(
+            Reminder.order(by: \.id).fetchAll(db) == [
+              Reminder(id: 1, title: "Oat milk", remindersListID: 1),
+              Reminder(id: 2, title: "Send email", remindersListID: 2),
+            ]
+          )
+        }
+        let cachedShareIDs = try await syncEngine.metadatabase.read { db in
+          try SyncMetadata
+            .where { $0.recordType.eq(RemindersList.tableName) }
+            .order(by: \.recordPrimaryKey)
+            .fetchAll(db)
+            .map { $0.share?.recordID }
+        }
+        #expect(cachedShareIDs == [shareA.share.recordID, shareB.share.recordID])
+
+        // Verify the unsynced edit on Share A is still pending and uploads cleanly.
+        try await syncEngine.processPendingRecordZoneChanges(scope: .shared)
+        let savedReminderA = try syncEngine.shared.database.record(for: shareA.reminder.recordID)
+        #expect(savedReminderA.encryptedValues["title"] as? String == "Oat milk")
+      }
+
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test func acceptShareFirstTimeIncludesChildren() async throws {
+        let externalZone = CKRecordZone(
+          zoneID: CKRecordZone.ID(
+            zoneName: "external.zone",
+            ownerName: "external.owner"
+          )
+        )
+        try await syncEngine.modifyRecordZones(scope: .shared, saving: [externalZone]).notify()
+
+        let remindersListRecord = CKRecord(
+          recordType: RemindersList.tableName,
+          recordID: RemindersList.recordID(for: 1, zoneID: externalZone.zoneID)
+        )
+        remindersListRecord.setValue(1, forKey: "id", at: now)
+        remindersListRecord.setValue("Personal", forKey: "title", at: now)
+        let share = CKShare(
+          rootRecord: remindersListRecord,
+          shareID: CKRecord.ID(
+            recordName: "share-\(remindersListRecord.recordID.recordName)",
+            zoneID: remindersListRecord.recordID.zoneID
+          )
+        )
+        let reminderRecord = CKRecord(
+          recordType: Reminder.tableName,
+          recordID: Reminder.recordID(for: 1, zoneID: externalZone.zoneID)
+        )
+        reminderRecord.parent = CKRecord.Reference(
+          recordID: remindersListRecord.recordID,
+          action: .none
+        )
+        reminderRecord.setValue(1, forKey: "id", at: now)
+        reminderRecord.setValue(false, forKey: "isCompleted", at: now)
+        reminderRecord.setValue("Get milk", forKey: "title", at: now)
+        reminderRecord.setValue(1, forKey: "remindersListID", at: now)
+
+        _ = try syncEngine.modifyRecords(
+          scope: .shared,
+          saving: [share, remindersListRecord, reminderRecord]
+        )
+
+        let freshShare = try syncEngine.shared.database.record(for: share.recordID) as! CKShare
+        let freshList = try syncEngine.shared.database.record(for: remindersListRecord.recordID)
+        try await syncEngine.acceptShare(
+          metadata: ShareMetadata(
+            containerIdentifier: container.containerIdentifier!,
+            hierarchicalRootRecordID: freshList.recordID,
+            rootRecord: freshList,
+            share: freshShare
+          )
+        )
+
+        try await userDatabase.read { db in
+          try #expect(
+            RemindersList.all.fetchAll(db) == [RemindersList(id: 1, title: "Personal")]
+          )
+          try #expect(
+            Reminder.all.fetchAll(db) == [
+              Reminder(id: 1, title: "Get milk", remindersListID: 1)
+            ]
+          )
+        }
+        let cachedShare = try await syncEngine.metadatabase.read { db in
+          try SyncMetadata.find(remindersListRecord.recordID).fetchOne(db)?.share
+        }
+        #expect(cachedShare?.recordID == share.recordID)
+      }
+
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test func acceptShareAfterLeavingFetchesAllPages() async throws {
+        let externalZone = CKRecordZone(
+          zoneID: CKRecordZone.ID(
+            zoneName: "external.zone",
+            ownerName: "external.owner"
+          )
+        )
+        try await syncEngine.modifyRecordZones(scope: .shared, saving: [externalZone]).notify()
+
+        let remindersListRecord = CKRecord(
+          recordType: RemindersList.tableName,
+          recordID: RemindersList.recordID(for: 1, zoneID: externalZone.zoneID)
+        )
+        remindersListRecord.setValue(1, forKey: "id", at: now)
+        remindersListRecord.setValue("Personal", forKey: "title", at: now)
+        let share = CKShare(
+          rootRecord: remindersListRecord,
+          shareID: CKRecord.ID(
+            recordName: "share-\(remindersListRecord.recordID.recordName)",
+            zoneID: remindersListRecord.recordID.zoneID
+          )
+        )
+        let reminderRecords = (1...4).map { id in
+          let record = CKRecord(
+            recordType: Reminder.tableName,
+            recordID: Reminder.recordID(for: id, zoneID: externalZone.zoneID)
+          )
+          record.parent = CKRecord.Reference(
+            recordID: remindersListRecord.recordID,
+            action: .none
+          )
+          record.setValue(id, forKey: "id", at: now)
+          record.setValue(false, forKey: "isCompleted", at: now)
+          record.setValue("Reminder \(id)", forKey: "title", at: now)
+          record.setValue(1, forKey: "remindersListID", at: now)
+          return record
+        }
+
+        _ = try syncEngine.modifyRecords(
+          scope: .shared,
+          saving: [share, remindersListRecord] + reminderRecords
+        )
+
+        let freshShare = try syncEngine.shared.database.record(for: share.recordID) as! CKShare
+        let freshList = try syncEngine.shared.database.record(for: remindersListRecord.recordID)
+        try await syncEngine.acceptShare(
+          metadata: ShareMetadata(
+            containerIdentifier: container.containerIdentifier!,
+            hierarchicalRootRecordID: freshList.recordID,
+            rootRecord: freshList,
+            share: freshShare
+          )
+        )
+
+        await syncEngine.handleEvent(
+          .fetchedDatabaseChanges(
+            modifications: [],
+            deletions: [(externalZone.zoneID, .deleted)]
+          ),
+          syncEngine: syncEngine.shared
+        )
+        try await userDatabase.read { db in
+          try #expect(RemindersList.all.fetchAll(db).isEmpty)
+          try #expect(Reminder.all.fetchAll(db).isEmpty)
+        }
+
+        // Force pagination: 6 total records (share, root, 4 children) with limit 2 => 3 pages.
+        syncEngine.shared.database.state.withValue {
+          $0.recordZoneChangesResultsLimit = 2
+          $0.recordZoneChangesRequests.removeAll()
+        }
+
+        let rejoinShare = try syncEngine.shared.database.record(for: share.recordID) as! CKShare
+        let rejoinList = try syncEngine.shared.database.record(for: remindersListRecord.recordID)
+        try await syncEngine.acceptShare(
+          metadata: ShareMetadata(
+            containerIdentifier: container.containerIdentifier!,
+            hierarchicalRootRecordID: rejoinList.recordID,
+            rootRecord: rejoinList,
+            share: rejoinShare
+          )
+        )
+
+        let requests = syncEngine.shared.database.state.withValue(\.recordZoneChangesRequests)
+        #expect(requests.count == 3)
+        #expect(requests.allSatisfy { $0.zoneID == externalZone.zoneID })
+        #expect(requests[0].since == nil)
+        #expect(requests[1].since != nil)
+        #expect(requests[2].since != nil)
+        #expect(requests[1].since != requests[2].since)
+
+        try await userDatabase.read { db in
+          try #expect(
+            RemindersList.all.fetchAll(db) == [RemindersList(id: 1, title: "Personal")]
+          )
+          try #expect(
+            Reminder.order(by: \.id).fetchAll(db) == (1...4).map { id in
+              Reminder(id: id, title: "Reminder \(id)", remindersListID: 1)
+            }
+          )
+        }
+        let cachedShareAfterRejoin = try await syncEngine.metadatabase.read { db in
+          try SyncMetadata.find(remindersListRecord.recordID).fetchOne(db)?.share
+        }
+        #expect(cachedShareAfterRejoin?.recordID == share.recordID)
+      }
     }
   }
 #endif

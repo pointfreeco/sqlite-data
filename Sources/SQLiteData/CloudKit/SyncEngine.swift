@@ -963,11 +963,66 @@
       }
       let container = type(of: container).createContainer(identifier: metadata.containerIdentifier)
       _ = try await container.accept(metadata)
-      try await syncEngines.shared?.fetchChanges(
+      guard let sharedSyncEngine = syncEngines.shared
+      else { return }
+      // NB: CKSyncEngine retains a zone's change token even after a participant leaves a share,
+      //     so fetchChanges alone misses unchanged records when re-accepting. Backfill the zone
+      //     from scratch before refreshing CKSyncEngine's state.
+      let (modifications, deletions) = try await fetchAllRecordZoneChanges(
+        inZoneWith: rootRecordID.zoneID,
+        database: sharedSyncEngine.database
+      )
+      if !modifications.isEmpty || !deletions.isEmpty {
+        await handleEvent(
+          .fetchedRecordZoneChanges(modifications: modifications, deletions: deletions),
+          syncEngine: sharedSyncEngine
+        )
+      }
+      try await sharedSyncEngine.fetchChanges(
         CKSyncEngine.FetchChangesOptions(
           scope: .zoneIDs([rootRecordID.zoneID]),
           operationGroup: nil
         )
+      )
+    }
+
+    private func fetchAllRecordZoneChanges(
+      inZoneWith zoneID: CKRecordZone.ID,
+      database: any CloudDatabase
+    ) async throws -> (
+      modifications: [CKRecord],
+      deletions: [(recordID: CKRecord.ID, recordType: CKRecord.RecordType)]
+    ) {
+      var modificationsByID: OrderedDictionary<CKRecord.ID, CKRecord> = [:]
+      var deletionsByID: OrderedDictionary<CKRecord.ID, CKRecord.RecordType> = [:]
+      var changeToken: ServerChangeToken?
+      var moreComing = true
+      while moreComing {
+        try Task.checkCancellation()
+        let changes = try await withRateLimiting {
+          try await database.recordZoneChanges(inZoneWith: zoneID, since: changeToken)
+        }
+        for deletion in changes.deletions {
+          modificationsByID.removeValue(forKey: deletion.recordID)
+          deletionsByID[deletion.recordID] = deletion.recordType
+        }
+        for (recordID, result) in changes.modificationResultsByID {
+          switch result {
+          case .success(let record):
+            deletionsByID.removeValue(forKey: recordID)
+            modificationsByID[recordID] = record
+          case .failure(let error as CKError) where error.code == .unknownItem:
+            continue
+          case .failure(let error):
+            reportIssue(error)
+          }
+        }
+        changeToken = changes.changeToken
+        moreComing = changes.moreComing
+      }
+      return (
+        modifications: Array(modificationsByID.values),
+        deletions: deletionsByID.map { (recordID: $0.key, recordType: $0.value) }
       )
     }
 

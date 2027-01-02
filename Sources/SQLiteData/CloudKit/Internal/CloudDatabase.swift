@@ -1,6 +1,39 @@
 #if canImport(CloudKit)
   public import CloudKit
 
+  @available(macOS 12, iOS 15, tvOS 15, watchOS 8, *)
+  package enum ServerChangeToken: Hashable, Sendable {
+    case cloudKit(CKServerChangeToken)
+    case mock(Int)
+
+    var rawValue: CKServerChangeToken? {
+      switch self {
+      case .cloudKit(let token): token
+      case .mock: nil
+      }
+    }
+  }
+
+  @available(macOS 12, iOS 15, tvOS 15, watchOS 8, *)
+  package struct RecordZoneChanges: Sendable {
+    package var modificationResultsByID: [CKRecord.ID: Result<CKRecord, any Error>]
+    package var deletions: [(recordID: CKRecord.ID, recordType: CKRecord.RecordType)]
+    package var changeToken: ServerChangeToken
+    package var moreComing: Bool
+
+    package init(
+      modificationResultsByID: [CKRecord.ID: Result<CKRecord, any Error>],
+      deletions: [(recordID: CKRecord.ID, recordType: CKRecord.RecordType)],
+      changeToken: ServerChangeToken,
+      moreComing: Bool
+    ) {
+      self.modificationResultsByID = modificationResultsByID
+      self.deletions = deletions
+      self.changeToken = changeToken
+      self.moreComing = moreComing
+    }
+  }
+
   package protocol CloudDatabase: AnyObject, Hashable, Sendable {
     var databaseScope: CKDatabase.Scope { get }
 
@@ -11,6 +44,14 @@
       for ids: [CKRecord.ID],
       desiredKeys: [CKRecord.FieldKey]?
     ) async throws -> [CKRecord.ID: Result<CKRecord, any Error>]
+
+    @available(macOS 12, iOS 15, tvOS 15, watchOS 8, *)
+    func recordZoneChanges(
+      inZoneWith zoneID: CKRecordZone.ID,
+      since changeToken: ServerChangeToken?,
+      desiredKeys: [CKRecord.FieldKey]?,
+      resultsLimit: Int?
+    ) async throws -> RecordZoneChanges
 
     @available(macOS 12, iOS 15, tvOS 15, watchOS 8, *)
     func modifyRecords(
@@ -34,6 +75,19 @@
   }
 
   extension CloudDatabase {
+    @available(macOS 12, iOS 15, tvOS 15, watchOS 8, *)
+    package func recordZoneChanges(
+      inZoneWith zoneID: CKRecordZone.ID,
+      since changeToken: ServerChangeToken?
+    ) async throws -> RecordZoneChanges {
+      try await recordZoneChanges(
+        inZoneWith: zoneID,
+        since: changeToken,
+        desiredKeys: nil,
+        resultsLimit: nil
+      )
+    }
+
     @available(macOS 12, iOS 15, tvOS 15, watchOS 8, *)
     func modifyRecords(
       saving recordsToSave: [CKRecord],
@@ -70,7 +124,28 @@
     }
   }
 
-  extension CKDatabase: CloudDatabase {}
+  extension CKDatabase: CloudDatabase {
+    @available(macOS 12, iOS 15, tvOS 15, watchOS 8, *)
+    package func recordZoneChanges(
+      inZoneWith zoneID: CKRecordZone.ID,
+      since changeToken: ServerChangeToken?,
+      desiredKeys: [CKRecord.FieldKey]?,
+      resultsLimit: Int?
+    ) async throws -> RecordZoneChanges {
+      let changes = try await recordZoneChanges(
+        inZoneWith: zoneID,
+        since: changeToken?.rawValue,
+        desiredKeys: desiredKeys,
+        resultsLimit: resultsLimit
+      )
+      return RecordZoneChanges(
+        modificationResultsByID: changes.modificationResultsByID.mapValues { $0.map(\.record) },
+        deletions: changes.deletions.map { (recordID: $0.recordID, recordType: $0.recordType) },
+        changeToken: .cloudKit(changes.changeToken),
+        moreComing: changes.moreComing
+      )
+    }
+  }
 
   final class AnyCloudDatabase: CloudDatabase {
     let rawValue: any CloudDatabase
@@ -92,6 +167,21 @@
       desiredKeys: [CKRecord.FieldKey]?
     ) async throws -> [CKRecord.ID: Result<CKRecord, any Error>] {
       try await rawValue.records(for: ids, desiredKeys: desiredKeys)
+    }
+
+    @available(macOS 12, iOS 15, tvOS 15, watchOS 8, *)
+    func recordZoneChanges(
+      inZoneWith zoneID: CKRecordZone.ID,
+      since changeToken: ServerChangeToken?,
+      desiredKeys: [CKRecord.FieldKey]?,
+      resultsLimit: Int?
+    ) async throws -> RecordZoneChanges {
+      try await rawValue.recordZoneChanges(
+        inZoneWith: zoneID,
+        since: changeToken,
+        desiredKeys: desiredKeys,
+        resultsLimit: resultsLimit
+      )
     }
 
     @available(macOS 12, iOS 15, tvOS 15, watchOS 8, *)

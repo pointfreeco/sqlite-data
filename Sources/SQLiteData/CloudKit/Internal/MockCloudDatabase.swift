@@ -24,6 +24,8 @@
       package var rateLimitDuration: Duration
       fileprivate var requestTimestamps: [AnyClock<Duration>.Instant] = []
       package var fetchedRecordIDs: [CKRecord.ID] = []
+      package var recordZoneChangesResultsLimit: Int?
+      package var recordZoneChangesRequests: [(zoneID: CKRecordZone.ID, since: ServerChangeToken?)] = []
       mutating func nextRecordChangeTag() -> Int {
         lastRecordChangeTag += 1
         return lastRecordChangeTag
@@ -102,25 +104,92 @@
             else { throw CKError(.zoneNotFound) }
             guard let record = zone.records[recordID]
             else { throw CKError(.unknownItem) }
-            guard let record = record.copy() as? CKRecord
-            else { fatalError("Could not copy CKRecord.") }
-
-            for key in record.allKeys() {
-              guard let assetData = state.assets[AssetID(recordID: record.recordID, key: key)]
-              else { continue }
-              let url = dataManager.wrappedValue.temporaryDirectory.appending(
-                path: uuid.wrappedValue().uuidString
-              )
-              try dataManager.wrappedValue.save(assetData, to: url)
-              record[key] = CKAsset(fileURL: url)
-            }
-
+            let recordCopy = try copyRecord(record, assets: state.assets)
             state.fetchedRecordIDs.append(recordID)
-            return record
+            return recordCopy
           }
         }
         return result
       }
+    }
+
+    package func recordZoneChanges(
+      inZoneWith zoneID: CKRecordZone.ID,
+      since changeToken: ServerChangeToken?,
+      desiredKeys: [CKRecord.FieldKey]?,
+      resultsLimit: Int?
+    ) throws -> RecordZoneChanges {
+      let accountStatus = container.accountStatus()
+      guard accountStatus == .available
+      else { throw ckError(forAccountStatus: accountStatus) }
+      try updateRateLimit()
+
+      return try state.withValue { state in
+        state.recordZoneChangesRequests.append((zoneID: zoneID, since: changeToken))
+        guard let zone = state.storage[zoneID]
+        else { throw CKError(.zoneNotFound) }
+
+        let sinceTag: Int
+        switch changeToken {
+        case nil:
+          sinceTag = 0
+        case .mock(let tag):
+          sinceTag = tag
+        case .cloudKit:
+          fatalError("MockCloudDatabase does not support CKServerChangeToken.")
+        }
+
+        let matchingRecords = zone.records.values
+          .filter {
+            precondition(
+              $0._recordChangeTag != nil,
+              "Records stored in database should have their 'recordChangeTag' assigned."
+            )
+            return $0._recordChangeTag! > sinceTag
+          }
+          .sorted { $0._recordChangeTag! < $1._recordChangeTag! }
+
+        let limit = resultsLimit ?? state.recordZoneChangesResultsLimit
+        let page: ArraySlice<CKRecord>
+        let moreComing: Bool
+        if let limit, limit > 0, matchingRecords.count > limit {
+          page = matchingRecords.prefix(limit)
+          moreComing = true
+        } else {
+          page = matchingRecords[...]
+          moreComing = false
+        }
+
+        let assets = state.assets
+        var modificationResultsByID: [CKRecord.ID: Result<CKRecord, any Error>] = [:]
+        for record in page {
+          modificationResultsByID[record.recordID] = Result {
+            try copyRecord(record, assets: assets)
+          }
+        }
+        let nextChangeToken = page.last?._recordChangeTag ?? sinceTag
+        return RecordZoneChanges(
+          modificationResultsByID: modificationResultsByID,
+          deletions: [],
+          changeToken: .mock(nextChangeToken),
+          moreComing: moreComing
+        )
+      }
+    }
+
+    private func copyRecord(_ record: CKRecord, assets: [AssetID: Data]) throws -> CKRecord {
+      guard let record = record.copy() as? CKRecord
+      else { fatalError("Could not copy CKRecord.") }
+      for key in record.allKeys() {
+        guard let assetData = assets[AssetID(recordID: record.recordID, key: key)]
+        else { continue }
+        let url = dataManager.wrappedValue.temporaryDirectory.appending(
+          path: uuid.wrappedValue().uuidString
+        )
+        try dataManager.wrappedValue.save(assetData, to: url)
+        record[key] = CKAsset(fileURL: url)
+      }
+      return record
     }
 
     package func modifyRecords(
